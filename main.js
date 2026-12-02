@@ -169,7 +169,8 @@ var ExternalFolderAutoImporterPlugin = class extends import_obsidian.Plugin {
     console.error(`[External Folder Auto-Importer] ${message}`, error);
     void this.debug(`${message}: ${String(error)}`);
     if (this.settings.showNotice) {
-      new import_obsidian.Notice(`External Folder Auto-Importer\uFF1A${message}`);
+      const detail = error instanceof Error ? error.message : String(error);
+      new import_obsidian.Notice(`External Folder Auto-Importer\uFF1A${message}\uFF08${detail}\uFF09`, 1e4);
     }
   }
   normalizeFolder(folder) {
@@ -281,8 +282,12 @@ var ExternalFolderAutoImporterPlugin = class extends import_obsidian.Plugin {
       }
       if (!entry.isFile()) continue;
       if (entry.name.startsWith(".")) continue;
-      const stat = await fs.stat(abs);
-      result.push({ abs, rel, size: stat.size, mtimeMs: stat.mtimeMs });
+      try {
+        const stat = await fs.stat(abs);
+        result.push({ abs, rel, size: stat.size, mtimeMs: stat.mtimeMs });
+      } catch {
+        continue;
+      }
     }
     return result;
   }

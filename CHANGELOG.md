@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.0.7
+
+- A file that vanishes or is unreadable mid-scan is now skipped instead of aborting the whole scan.
+- Error notices now include the underlying error message for easier diagnosis.
+
 ## 2.0.6
 
 - Removed the plugin name from the settings heading (Obsidian shows it in the tab already); the desktop-only note moved into the watched-folder description.

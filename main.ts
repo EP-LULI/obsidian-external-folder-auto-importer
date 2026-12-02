@@ -200,7 +200,8 @@ export default class ExternalFolderAutoImporterPlugin extends Plugin {
     console.error(`[External Folder Auto-Importer] ${message}`, error);
     void this.debug(`${message}: ${String(error)}`);
     if (this.settings.showNotice) {
-      new Notice(`External Folder Auto-Importer：${message}`);
+      const detail = error instanceof Error ? error.message : String(error);
+      new Notice(`External Folder Auto-Importer：${message}（${detail}）`, 10000);
     }
   }
 
@@ -355,8 +356,14 @@ export default class ExternalFolderAutoImporterPlugin extends Plugin {
       if (!entry.isFile()) continue;
       if (entry.name.startsWith(".")) continue;
 
-      const stat = await fs.stat(abs);
-      result.push({ abs, rel, size: stat.size, mtimeMs: stat.mtimeMs });
+      try {
+        const stat = await fs.stat(abs);
+        result.push({ abs, rel, size: stat.size, mtimeMs: stat.mtimeMs });
+      } catch {
+        // File vanished or is unreadable mid-walk; skip it instead of
+        // aborting the entire scan.
+        continue;
+      }
     }
 
     return result;

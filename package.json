@@ -1,6 +1,6 @@
 {
   "name": "external-folder-auto-importer",
-  "version": "2.0.6",
+  "version": "2.0.7",
   "description": "Obsidian plugin that watches a vault or external folder, imports new files into the vault, and opens them automatically.",
   "main": "main.js",
   "scripts": {
