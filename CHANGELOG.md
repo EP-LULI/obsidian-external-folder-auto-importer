@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.6
+
+- Removed the plugin name from the settings heading (Obsidian shows it in the tab already); the desktop-only note moved into the watched-folder description.
+
 ## 2.0.5
 
 - An empty watched-folder setting now means "do not watch" instead of "watch the whole vault". Enter `/` to watch the entire vault explicitly.

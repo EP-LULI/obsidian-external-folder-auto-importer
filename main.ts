@@ -654,16 +654,10 @@ class ExternalFolderSettingTab extends PluginSettingTab {
   display(): void {
     const { containerEl } = this;
     containerEl.empty();
-    new Setting(containerEl)
-      .setName("External Folder Auto-Importer")
-      .setDesc(
-        "监听 vault 内或外部目录中的新文件，自动导入到 vault 并打开。外部目录模式仅桌面端可用。",
-      )
-      .setHeading();
 
     new Setting(containerEl)
       .setName("监听文件夹")
-      .setDesc("留空表示不监听；填 / 表示整个 vault；也可填 vault 内相对路径或外部绝对路径。")
+      .setDesc("留空表示不监听；填 / 表示整个 vault；也可填 vault 内相对路径或外部绝对路径（外部目录模式仅桌面端可用）。")
       .addText((text) =>
         text
           .setPlaceholder("Inbox、/（整个 vault）或 /绝对路径")
