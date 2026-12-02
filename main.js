@@ -129,7 +129,7 @@ var ExternalFolderAutoImporterPlugin = class extends import_obsidian.Plugin {
           this.suppressVaultOpens = false;
         }, 3e3);
       }
-      if (this.settings.openOnStartup) {
+      if (this.settings.openOnStartup && this.isConfigured()) {
         try {
           await this.openLatest(Math.max(1, this.settings.startupCount));
           void this.debug("openLatest finished");
@@ -196,6 +196,7 @@ var ExternalFolderAutoImporterPlugin = class extends import_obsidian.Plugin {
     return this.ignoreList().some((pattern) => lower.includes(pattern.toLowerCase()));
   }
   isWatched(file) {
+    if (!this.isConfigured()) return false;
     const exts = this.extensionList();
     if (exts.length > 0 && !exts.includes(file.extension.toLowerCase())) {
       return false;
@@ -203,6 +204,9 @@ var ExternalFolderAutoImporterPlugin = class extends import_obsidian.Plugin {
     const folder = this.getEffectiveVaultFolder();
     if (!folder) return true;
     return file.path.startsWith(folder + "/");
+  }
+  isConfigured() {
+    return this.settings.watchedFolder.trim().length > 0;
   }
   onFileCreated(file) {
     if (!this.settings.openOnCreate) return;
@@ -517,8 +521,8 @@ var ExternalFolderSettingTab = class extends import_obsidian.PluginSettingTab {
     new import_obsidian.Setting(containerEl).setName("External Folder Auto-Importer").setDesc(
       "\u76D1\u542C vault \u5185\u6216\u5916\u90E8\u76EE\u5F55\u4E2D\u7684\u65B0\u6587\u4EF6\uFF0C\u81EA\u52A8\u5BFC\u5165\u5230 vault \u5E76\u6253\u5F00\u3002\u5916\u90E8\u76EE\u5F55\u6A21\u5F0F\u4EC5\u684C\u9762\u7AEF\u53EF\u7528\u3002"
     ).setHeading();
-    new import_obsidian.Setting(containerEl).setName("\u76D1\u542C\u6587\u4EF6\u5939").setDesc("\u53EF\u586B vault \u5185\u76F8\u5BF9\u8DEF\u5F84\uFF0C\u4E5F\u53EF\u586B\u5916\u90E8\u7EDD\u5BF9\u8DEF\u5F84\u3002").addText(
-      (text) => text.setPlaceholder("Inbox \u6216 /\u7EDD\u5BF9\u8DEF\u5F84/briefings").setValue(this.plugin.settings.watchedFolder).onChange((value) => {
+    new import_obsidian.Setting(containerEl).setName("\u76D1\u542C\u6587\u4EF6\u5939").setDesc("\u7559\u7A7A\u8868\u793A\u4E0D\u76D1\u542C\uFF1B\u586B / \u8868\u793A\u6574\u4E2A vault\uFF1B\u4E5F\u53EF\u586B vault \u5185\u76F8\u5BF9\u8DEF\u5F84\u6216\u5916\u90E8\u7EDD\u5BF9\u8DEF\u5F84\u3002").addText(
+      (text) => text.setPlaceholder("Inbox\u3001/\uFF08\u6574\u4E2A vault\uFF09\u6216 /\u7EDD\u5BF9\u8DEF\u5F84").setValue(this.plugin.settings.watchedFolder).onChange((value) => {
         this.applyChange(() => {
           this.plugin.settings.watchedFolder = value;
         });

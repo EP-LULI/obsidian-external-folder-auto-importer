@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.0.5
+
+- An empty watched-folder setting now means "do not watch" instead of "watch the whole vault". Enter `/` to watch the entire vault explicitly.
+- Startup auto-open is skipped while no folder is configured, so a fresh install no longer pops "no files found" notices.
+- Settings hint updated to explain the empty/`/` semantics.
+
 ## 2.0.4
 
 - Fixed all `no-unsafe-*` lint warnings: the Electron bridge is now fully typed instead of `any`.

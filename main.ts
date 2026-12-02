@@ -155,7 +155,7 @@ export default class ExternalFolderAutoImporterPlugin extends Plugin {
           this.suppressVaultOpens = false;
         }, 3000);
       }
-      if (this.settings.openOnStartup) {
+      if (this.settings.openOnStartup && this.isConfigured()) {
         try {
           await this.openLatest(Math.max(1, this.settings.startupCount));
           void this.debug("openLatest finished");
@@ -241,14 +241,20 @@ export default class ExternalFolderAutoImporterPlugin extends Plugin {
   }
 
   private isWatched(file: TFile): boolean {
+    if (!this.isConfigured()) return false;
+
     const exts = this.extensionList();
     if (exts.length > 0 && !exts.includes(file.extension.toLowerCase())) {
       return false;
     }
 
     const folder = this.getEffectiveVaultFolder();
-    if (!folder) return true;
+    if (!folder) return true; // an explicit "/" means the whole vault
     return file.path.startsWith(folder + "/");
+  }
+
+  private isConfigured(): boolean {
+    return this.settings.watchedFolder.trim().length > 0;
   }
 
   private onFileCreated(file: TAbstractFile): void {
@@ -657,10 +663,10 @@ class ExternalFolderSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName("监听文件夹")
-      .setDesc("可填 vault 内相对路径，也可填外部绝对路径。")
+      .setDesc("留空表示不监听；填 / 表示整个 vault；也可填 vault 内相对路径或外部绝对路径。")
       .addText((text) =>
         text
-          .setPlaceholder("Inbox 或 /绝对路径/briefings")
+          .setPlaceholder("Inbox、/（整个 vault）或 /绝对路径")
           .setValue(this.plugin.settings.watchedFolder)
           .onChange((value) => {
             this.applyChange(() => {
