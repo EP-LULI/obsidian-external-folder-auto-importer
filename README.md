@@ -40,7 +40,7 @@ An Obsidian plugin that watches a vault folder **or an external desktop folder**
 
 | Setting | Default | Description |
 |---|---|---|
-| Watched folder | empty | Vault-relative path or external absolute path |
+| Watched folders | empty | List of vault-relative paths, `/` (whole vault), or external absolute paths (external mode: desktop only) |
 | Import folder | `Inbox` | Destination folder inside the vault |
 | Extensions | `md` | Comma-separated; empty means no filter |
 | Recursive | on | Include subfolders |

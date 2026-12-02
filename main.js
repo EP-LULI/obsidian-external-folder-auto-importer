@@ -30,7 +30,7 @@ module.exports = __toCommonJS(main_exports);
 var import_fs = require("fs");
 var import_obsidian = require("obsidian");
 var DEFAULT_SETTINGS = {
-  watchedFolder: "",
+  watchedFolders: [],
   vaultImportFolder: "Inbox",
   extensions: "md",
   recursive: true,
@@ -51,6 +51,7 @@ var DEFAULT_SETTINGS = {
   importedFiles: {}
 };
 var EAR_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8.2 4.2 C5.2 6.2 4.6 10 6.2 14 C8 18.4 10.8 21.2 13.8 20.6 C16.4 20.1 17.2 17.4 15.6 15.4"/><path d="M10.8 8.2 C9.8 9.8 9.8 11.8 10.9 13.6"/></svg>';
+var EAR_SVG_PAUSED = EAR_SVG.replace("</svg>", '<path d="M4.8 4.8 L19.2 19.2"/></svg>');
 var ExternalFolderAutoImporterPlugin = class extends import_obsidian.Plugin {
   constructor() {
     super(...arguments);
@@ -64,6 +65,7 @@ var ExternalFolderAutoImporterPlugin = class extends import_obsidian.Plugin {
     // Session-only: pause directory scanning until Obsidian restarts. Never persisted.
     this.scanPaused = false;
     this.scanRibbonEl = null;
+    this.menuRibbonEl = null;
   }
   async onload() {
     await this.loadSettings();
@@ -102,7 +104,8 @@ var ExternalFolderAutoImporterPlugin = class extends import_obsidian.Plugin {
       this.addRibbonIcon("rotate-ccw", "\u91CD\u7F6E\u5BFC\u5165\u8BB0\u5F55", () => void this.commandResetImportState());
     } else if (this.settings.ribbonMode === "menu") {
       (0, import_obsidian.addIcon)("efai-ear", EAR_SVG);
-      this.addRibbonIcon(
+      (0, import_obsidian.addIcon)("efai-ear-paused", EAR_SVG_PAUSED);
+      this.menuRibbonEl = this.addRibbonIcon(
         "efai-ear",
         "External Folder Auto-Importer \u5FEB\u6377\u64CD\u4F5C",
         (evt) => this.showRibbonMenu(evt)
@@ -163,6 +166,20 @@ var ExternalFolderAutoImporterPlugin = class extends import_obsidian.Plugin {
     if (saved && typeof saved.showRibbonIcons === "boolean" && saved.ribbonMode === void 0) {
       this.settings.ribbonMode = saved.showRibbonIcons ? "spread" : "hidden";
     }
+    if (saved && !Array.isArray(saved.watchedFolders)) {
+      const legacy = typeof saved.watchedFolder === "string" ? saved.watchedFolder : "";
+      this.settings.watchedFolders = legacy.trim() ? [legacy] : [];
+      const source = this.settings.watchedFolders.find((f) => this.isExternalPath(f));
+      if (source && Object.keys(this.settings.importedFiles).length > 0) {
+        const namespaced = {};
+        for (const [key, sig] of Object.entries(this.settings.importedFiles)) {
+          namespaced[`${source.trim()}
+${key}`] = sig;
+        }
+        this.settings.importedFiles = namespaced;
+        void this.saveSettings();
+      }
+    }
   }
   async saveSettings() {
     await this.saveData(this.settings);
@@ -188,15 +205,31 @@ var ExternalFolderAutoImporterPlugin = class extends import_obsidian.Plugin {
   normalizeFolder(folder) {
     return folder.trim().replace(/^\/+|\/+$/g, "");
   }
+  isExternalPath(folder) {
+    const value = folder.trim();
+    return value !== "/" && (value.startsWith("/") || /^[A-Za-z]:[\\/]/.test(value));
+  }
+  externalSources() {
+    return this.settings.watchedFolders.map((f) => f.trim()).filter((f) => this.isExternalPath(f));
+  }
   isExternalSource() {
-    const value = this.settings.watchedFolder.trim();
-    return value.startsWith("/") || /^[A-Za-z]:[\\/]/.test(value);
+    return this.externalSources().length > 0;
   }
   getImportFolder() {
     return this.normalizeFolder(this.settings.vaultImportFolder || "Inbox");
   }
-  getEffectiveVaultFolder() {
-    return this.isExternalSource() ? this.getImportFolder() : this.normalizeFolder(this.settings.watchedFolder);
+  // Vault paths whose new files should be opened automatically. In external
+  // mode this is the import folder; vault-mode entries add their own
+  // prefixes; an empty string entry means the whole vault.
+  watchedVaultPrefixes() {
+    const prefixes = [];
+    if (this.isExternalSource()) prefixes.push(this.getImportFolder());
+    for (const raw of this.settings.watchedFolders) {
+      const value = raw.trim();
+      if (!value || this.isExternalPath(value)) continue;
+      prefixes.push(value === "/" ? "" : this.normalizeFolder(value));
+    }
+    return prefixes;
   }
   extensionList() {
     return this.settings.extensions.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
@@ -214,12 +247,12 @@ var ExternalFolderAutoImporterPlugin = class extends import_obsidian.Plugin {
     if (exts.length > 0 && !exts.includes(file.extension.toLowerCase())) {
       return false;
     }
-    const folder = this.getEffectiveVaultFolder();
-    if (!folder) return true;
-    return file.path.startsWith(folder + "/");
+    const prefixes = this.watchedVaultPrefixes();
+    if (prefixes.includes("")) return true;
+    return prefixes.some((prefix) => file.path.startsWith(prefix + "/"));
   }
   isConfigured() {
-    return this.settings.watchedFolder.trim().length > 0;
+    return this.settings.watchedFolders.some((f) => f.trim().length > 0);
   }
   onFileCreated(file) {
     if (!this.settings.openOnCreate) return;
@@ -304,97 +337,101 @@ var ExternalFolderAutoImporterPlugin = class extends import_obsidian.Plugin {
   }
   async scanExternal(openNew) {
     if (!import_obsidian.Platform.isDesktop) return [];
-    const source = this.settings.watchedFolder.trim();
-    if (!this.isExternalSource() || !source) return [];
+    if (!this.isExternalSource()) return [];
     if (this.scanning) {
       void this.debug("scan skipped: already running");
       return [];
     }
     this.scanning = true;
     try {
-      return await this.runScan(openNew, source);
+      return await this.runScan(openNew);
     } finally {
       this.scanning = false;
     }
   }
-  async runScan(openNew, source) {
-    void this.debug(`scanExternal start; openNew=${openNew}; source=${source}`);
-    const walked = await this.walkExternal(source, this.settings.recursive, "");
-    if (walked === null) {
-      void this.debug(`scan aborted: source not readable: ${source}`);
-      return [];
-    }
-    const entries = walked;
-    void this.debug(`walk ok; entries=${entries.length}`);
+  async runScan(openNew) {
     const imported = { ...this.settings.importedFiles ?? {} };
     const exts = this.extensionList();
     const isFirstRun = Object.keys(this.settings.importedFiles ?? {}).length === 0;
     let changed = false;
     const newPaths = [];
-    const present = new Set(entries.map((entry) => entry.rel));
-    for (const key of Object.keys(imported)) {
-      if (!present.has(key)) {
-        delete imported[key];
-        changed = true;
-      }
-    }
-    const candidates = [];
-    for (const entry of entries) {
-      const rel = entry.rel;
-      if (this.shouldIgnore(rel)) continue;
-      const ext = rel.includes(".") ? rel.split(".").pop().toLowerCase() : "";
-      if (exts.length > 0 && !exts.includes(ext)) continue;
-      const signature = Math.round(entry.mtimeMs);
-      if (imported[rel] === signature) continue;
-      if (!openNew && isFirstRun && !this.settings.importHistoryOnFirstRun) {
-        imported[rel] = signature;
-        changed = true;
+    for (const source of this.externalSources()) {
+      const walked = await this.walkExternal(source, this.settings.recursive, "");
+      if (walked === null) {
+        void this.debug(`scan aborted: source not readable: ${source}`);
         continue;
       }
-      candidates.push({ entry, signature, stable: !openNew });
-    }
-    if (openNew && candidates.length > 0) {
-      await Promise.all(
-        candidates.map(async (candidate) => {
-          await new Promise((resolve) => window.setTimeout(resolve, 700));
-          try {
-            const again = await import_fs.promises.stat(candidate.entry.abs);
-            candidate.stable = again.size === candidate.entry.size && Math.round(again.mtimeMs) === candidate.signature;
-          } catch {
-            candidate.stable = false;
-          }
-        })
-      );
-    }
-    for (const candidate of candidates) {
-      if (!candidate.stable) {
-        void this.debug(`unstable, skip: ${candidate.entry.rel}`);
-        continue;
+      const entries = walked;
+      void this.debug(`walk ok; source=${source}; entries=${entries.length}`);
+      const prefix = `${source}
+`;
+      const present = new Set(entries.map((entry) => entry.rel));
+      for (const key of Object.keys(imported)) {
+        if (key.startsWith(prefix) && !present.has(key.slice(prefix.length))) {
+          delete imported[key];
+          changed = true;
+        }
       }
-      const rel = candidate.entry.rel;
-      const folder = this.getImportFolder();
-      const destRel = folder ? `${folder}/${rel}` : rel;
-      const existing = this.app.vault.getAbstractFileByPath(destRel);
-      let targetRel = destRel;
-      if (existing) {
-        if (this.settings.conflictPolicy === "skip") {
-          void this.debug(`conflict skip: ${rel}`);
+      const candidates = [];
+      for (const entry of entries) {
+        const rel = entry.rel;
+        if (this.shouldIgnore(rel)) continue;
+        const ext = rel.includes(".") ? rel.split(".").pop().toLowerCase() : "";
+        if (exts.length > 0 && !exts.includes(ext)) continue;
+        const signature = Math.round(entry.mtimeMs);
+        const key = `${source}
+${rel}`;
+        if (imported[key] === signature) continue;
+        if (!openNew && isFirstRun && !this.settings.importHistoryOnFirstRun) {
+          imported[key] = signature;
+          changed = true;
           continue;
         }
-        if (this.settings.conflictPolicy === "rename") {
-          targetRel = this.uniqueDestRel(destRel);
-        }
+        candidates.push({ entry, signature, stable: !openNew, key });
       }
-      try {
-        await this.ensureVaultFolder(this.parentFolder(targetRel));
-        const adapter = this.app.vault.adapter;
-        await import_fs.promises.copyFile(candidate.entry.abs, adapter.getFullPath(targetRel));
-        imported[rel] = candidate.signature;
-        changed = true;
-        newPaths.push(targetRel);
-        void this.debug(`imported: ${rel} -> ${targetRel}`);
-      } catch (error) {
-        this.reportError(`\u5BFC\u5165\u5931\u8D25 ${rel}`, error);
+      if (openNew && candidates.length > 0) {
+        await Promise.all(
+          candidates.map(async (candidate) => {
+            await new Promise((resolve) => window.setTimeout(resolve, 700));
+            try {
+              const again = await import_fs.promises.stat(candidate.entry.abs);
+              candidate.stable = again.size === candidate.entry.size && Math.round(again.mtimeMs) === candidate.signature;
+            } catch {
+              candidate.stable = false;
+            }
+          })
+        );
+      }
+      for (const candidate of candidates) {
+        if (!candidate.stable) {
+          void this.debug(`unstable, skip: ${candidate.entry.rel}`);
+          continue;
+        }
+        const rel = candidate.entry.rel;
+        const folder = this.getImportFolder();
+        const destRel = folder ? `${folder}/${rel}` : rel;
+        const existing = this.app.vault.getAbstractFileByPath(destRel);
+        let targetRel = destRel;
+        if (existing) {
+          if (this.settings.conflictPolicy === "skip") {
+            void this.debug(`conflict skip: ${rel}`);
+            continue;
+          }
+          if (this.settings.conflictPolicy === "rename") {
+            targetRel = this.uniqueDestRel(destRel);
+          }
+        }
+        try {
+          await this.ensureVaultFolder(this.parentFolder(targetRel));
+          const adapter = this.app.vault.adapter;
+          await import_fs.promises.copyFile(candidate.entry.abs, adapter.getFullPath(targetRel));
+          imported[candidate.key] = candidate.signature;
+          changed = true;
+          newPaths.push(targetRel);
+          void this.debug(`imported: ${source} :: ${rel} -> ${targetRel}`);
+        } catch (error) {
+          this.reportError(`\u5BFC\u5165\u5931\u8D25 ${rel}`, error);
+        }
       }
     }
     if (changed) {
@@ -428,7 +465,6 @@ var ExternalFolderAutoImporterPlugin = class extends import_obsidian.Plugin {
     if (this.lastOpened?.path === file.path && now - this.lastOpened.at < 3e3) {
       return;
     }
-    this.lastOpened = { path: file.path, at: now };
     let leaf;
     if (forceNewTab || this.settings.openInNewTab) {
       leaf = this.app.workspace.getLeaf("tab");
@@ -436,6 +472,7 @@ var ExternalFolderAutoImporterPlugin = class extends import_obsidian.Plugin {
       leaf = this.app.workspace.getActiveViewOfType(import_obsidian.MarkdownView)?.leaf ?? this.app.workspace.getLeaf(false);
     }
     await leaf.openFile(file, { active: true });
+    this.lastOpened = { path: file.path, at: Date.now() };
     if (this.settings.openInPreview && leaf.view instanceof import_obsidian.MarkdownView) {
       const state = leaf.view.getState();
       await leaf.setViewState({
@@ -456,10 +493,16 @@ var ExternalFolderAutoImporterPlugin = class extends import_obsidian.Plugin {
       this.scanPaused ? "External Folder Auto-Importer\uFF1A\u5DF2\u6682\u505C\u626B\u63CF\u76EE\u5F55\uFF08\u672C\u6B21\u8FD0\u884C\u6709\u6548\uFF0C\u91CD\u542F\u540E\u81EA\u52A8\u6062\u590D\uFF09" : "External Folder Auto-Importer\uFF1A\u5DF2\u6062\u590D\u626B\u63CF\u76EE\u5F55"
     );
     void this.debug(`scan paused=${this.scanPaused}`);
+    const scanTitle = this.scanPaused ? "\u6062\u590D\u626B\u63CF\u76EE\u5F55" : "\u6682\u505C\u626B\u63CF\u76EE\u5F55\uFF08\u672C\u6B21\u8FD0\u884C\u6709\u6548\uFF09";
     if (this.scanRibbonEl) {
-      const title = this.scanPaused ? "\u6062\u590D\u626B\u63CF\u76EE\u5F55" : "\u6682\u505C\u626B\u63CF\u76EE\u5F55\uFF08\u672C\u6B21\u8FD0\u884C\u6709\u6548\uFF09";
-      this.scanRibbonEl.title = title;
-      this.scanRibbonEl.setAttribute("aria-label", title);
+      this.scanRibbonEl.title = scanTitle;
+      this.scanRibbonEl.setAttribute("aria-label", scanTitle);
+    }
+    if (this.menuRibbonEl) {
+      const menuTitle = this.scanPaused ? "External Folder Auto-Importer\uFF08\u626B\u63CF\u5DF2\u6682\u505C\uFF0C\u70B9\u51FB\u6062\u590D\uFF09" : "External Folder Auto-Importer \u5FEB\u6377\u64CD\u4F5C";
+      (0, import_obsidian.setIcon)(this.menuRibbonEl, this.scanPaused ? "efai-ear-paused" : "efai-ear");
+      this.menuRibbonEl.title = menuTitle;
+      this.menuRibbonEl.setAttribute("aria-label", menuTitle);
     }
   }
   async commandResetImportState() {
@@ -576,29 +619,55 @@ var ExternalFolderSettingTab = class extends import_obsidian.PluginSettingTab {
   display() {
     const { containerEl } = this;
     containerEl.empty();
-    new import_obsidian.Setting(containerEl).setName("\u76D1\u542C\u6587\u4EF6\u5939").setDesc("\u7559\u7A7A\u8868\u793A\u4E0D\u76D1\u542C\uFF1B\u586B / \u8868\u793A\u6574\u4E2A vault\uFF1B\u4E5F\u53EF\u586B vault \u5185\u76F8\u5BF9\u8DEF\u5F84\u6216\u5916\u90E8\u7EDD\u5BF9\u8DEF\u5F84\uFF08\u5916\u90E8\u76EE\u5F55\u6A21\u5F0F\u4EC5\u684C\u9762\u7AEF\u53EF\u7528\uFF09\u3002").addText(
-      (text) => text.setPlaceholder("Inbox\u3001/\uFF08\u6574\u4E2A vault\uFF09\u6216 /\u7EDD\u5BF9\u8DEF\u5F84").setValue(this.plugin.settings.watchedFolder).onChange((value) => {
+    new import_obsidian.Setting(containerEl).setName("\u76D1\u542C\u6587\u4EF6\u5939").setDesc(
+      "\u7559\u7A7A\u8868\u793A\u4E0D\u76D1\u542C\u3002\u6BCF\u884C\u4E00\u4E2A\uFF1Avault \u5185\u76F8\u5BF9\u8DEF\u5F84\u3001/\uFF08\u6574\u4E2A vault\uFF09\u6216\u5916\u90E8\u7EDD\u5BF9\u8DEF\u5F84\uFF08\u5916\u90E8\u76EE\u5F55\u6A21\u5F0F\u4EC5\u684C\u9762\u7AEF\u53EF\u7528\uFF09\uFF1B\u5916\u90E8\u76EE\u5F55\u7EDF\u4E00\u5BFC\u5165\u5230\u4E0B\u65B9\u76EE\u5F55\uFF0C\u91CD\u540D\u6309\u51B2\u7A81\u7B56\u7565\u5904\u7406\u3002"
+    ).addExtraButton(
+      (button) => button.setIcon("plus-circle").setTooltip("\u6DFB\u52A0\u76D1\u542C\u6587\u4EF6\u5939").onClick(() => {
         this.applyChange(() => {
-          this.plugin.settings.watchedFolder = value;
-        });
-      })
-    ).addExtraButton(
-      (button) => button.setIcon("folder").setTooltip("\u9009\u62E9 vault \u76EE\u5F55").onClick(() => {
-        new FolderSuggestModal(this.app, (path) => {
-          this.applyChange(() => {
-            this.plugin.settings.watchedFolder = path;
-          }, true);
-        }).open();
-      })
-    ).addExtraButton(
-      (button) => button.setIcon("hard-drive").setTooltip("\u9009\u62E9\u5916\u90E8\u6587\u4EF6\u5939\uFF08\u684C\u9762\u7AEF\uFF09").onClick(() => {
-        void this.plugin.pickExternalFolder((path) => {
-          this.applyChange(() => {
-            this.plugin.settings.watchedFolder = path;
-          }, true);
-        });
+          this.plugin.settings.watchedFolders.push("");
+        }, true);
       })
     );
+    const watchedContainer = containerEl.createDiv();
+    const renderWatchedFolders = () => {
+      watchedContainer.empty();
+      const folders = this.plugin.settings.watchedFolders;
+      if (folders.length === 0) {
+        new import_obsidian.Setting(watchedContainer).setDesc("\uFF08\u672A\u6DFB\u52A0\u76D1\u542C\u6587\u4EF6\u5939\uFF09");
+      }
+      folders.forEach((folder, index) => {
+        new import_obsidian.Setting(watchedContainer).setName(`\u6587\u4EF6\u5939 ${index + 1}`).addText(
+          (text) => text.setPlaceholder("Inbox\u3001/\uFF08\u6574\u4E2A vault\uFF09\u6216 /\u7EDD\u5BF9\u8DEF\u5F84").setValue(folder).onChange((value) => {
+            this.applyChange(() => {
+              folders[index] = value;
+            });
+          })
+        ).addExtraButton(
+          (button) => button.setIcon("folder").setTooltip("\u9009\u62E9 vault \u76EE\u5F55").onClick(() => {
+            new FolderSuggestModal(this.app, (path) => {
+              this.applyChange(() => {
+                folders[index] = path;
+              }, true);
+            }).open();
+          })
+        ).addExtraButton(
+          (button) => button.setIcon("hard-drive").setTooltip("\u9009\u62E9\u5916\u90E8\u6587\u4EF6\u5939\uFF08\u684C\u9762\u7AEF\uFF09").onClick(() => {
+            void this.plugin.pickExternalFolder((path) => {
+              this.applyChange(() => {
+                folders[index] = path;
+              }, true);
+            });
+          })
+        ).addExtraButton(
+          (button) => button.setIcon("circle-x").setTooltip("\u79FB\u9664").onClick(() => {
+            this.applyChange(() => {
+              folders.splice(index, 1);
+            }, true);
+          })
+        );
+      });
+    };
+    renderWatchedFolders();
     new import_obsidian.Setting(containerEl).setName("\u5BFC\u5165\u5230 vault \u7684\u76EE\u5F55").setDesc("\u5916\u90E8\u76EE\u5F55\u6A21\u5F0F\u4E0B\uFF0C\u65B0\u6587\u4EF6\u4F1A\u590D\u5236\u5230\u8FD9\u91CC\u518D\u6253\u5F00\u3002").addText(
       (text) => text.setPlaceholder("Inbox").setValue(this.plugin.settings.vaultImportFolder).onChange((value) => {
         this.applyChange(() => {

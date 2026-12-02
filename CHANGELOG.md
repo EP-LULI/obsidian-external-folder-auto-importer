@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.1.0
+
+- Watch multiple folders: the watched-folder setting is now a list. Each entry can be a vault path, `/` (whole vault), or an external absolute path. Existing single-folder configs and import records migrate automatically.
+- Import records are now namespaced per source folder, so identical relative paths in different watched folders never collide.
+- Pausing scans is now visible: the ribbon menu icon switches to a slashed ear while scanning is paused, and its tooltip shows the paused state.
+- Fixed: the dedupe timestamp for auto-open is recorded only after a successful open, so a failed open no longer blocks a retry.
+- Fixed: a watched folder of `/` is now treated as "the whole vault" instead of being misdetected as an external path.
+
+
 ## 2.0.10
 
 - Ribbon menu icon is now registered through Obsidian's official `addIcon` API instead of injecting SVG into the DOM.

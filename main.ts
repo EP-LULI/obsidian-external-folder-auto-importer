@@ -11,6 +11,7 @@ import {
   Plugin,
   PluginSettingTab,
   Setting,
+  setIcon,
   TAbstractFile,
   TFile,
   TFolder,
@@ -21,7 +22,7 @@ type ConflictPolicy = "skip" | "overwrite" | "rename";
 type RibbonMode = "hidden" | "spread" | "menu";
 
 interface ExternalFolderSettings {
-  watchedFolder: string;
+  watchedFolders: string[];
   vaultImportFolder: string;
   extensions: string;
   recursive: boolean;
@@ -43,7 +44,7 @@ interface ExternalFolderSettings {
 }
 
 const DEFAULT_SETTINGS: ExternalFolderSettings = {
-  watchedFolder: "",
+  watchedFolders: [],
   vaultImportFolder: "Inbox",
   extensions: "md",
   recursive: true,
@@ -93,6 +94,9 @@ const EAR_SVG =
   '<path d="M10.8 8.2 C9.8 9.8 9.8 11.8 10.9 13.6"/>' +
   "</svg>";
 
+// Same ear with a diagonal slash, shown only while scanning is paused.
+const EAR_SVG_PAUSED = EAR_SVG.replace("</svg>", '<path d="M4.8 4.8 L19.2 19.2"/></svg>');
+
 export default class ExternalFolderAutoImporterPlugin extends Plugin {
   settings: ExternalFolderSettings = { ...DEFAULT_SETTINGS };
 
@@ -105,6 +109,7 @@ export default class ExternalFolderAutoImporterPlugin extends Plugin {
   // Session-only: pause directory scanning until Obsidian restarts. Never persisted.
   private scanPaused = false;
   private scanRibbonEl: HTMLElement | null = null;
+  private menuRibbonEl: HTMLElement | null = null;
 
   async onload(): Promise<void> {
     await this.loadSettings();
@@ -149,8 +154,11 @@ export default class ExternalFolderAutoImporterPlugin extends Plugin {
       this.addRibbonIcon("rotate-ccw", "重置导入记录", () => void this.commandResetImportState());
     } else if (this.settings.ribbonMode === "menu") {
       addIcon("efai-ear", EAR_SVG);
-      this.addRibbonIcon("efai-ear", "External Folder Auto-Importer 快捷操作", (evt: MouseEvent) =>
-        this.showRibbonMenu(evt),
+      addIcon("efai-ear-paused", EAR_SVG_PAUSED);
+      this.menuRibbonEl = this.addRibbonIcon(
+        "efai-ear",
+        "External Folder Auto-Importer 快捷操作",
+        (evt: MouseEvent) => this.showRibbonMenu(evt),
       );
     }
 
@@ -208,13 +216,31 @@ export default class ExternalFolderAutoImporterPlugin extends Plugin {
 
   async loadSettings(): Promise<void> {
     const saved = (await this.loadData()) as
-      | (Partial<ExternalFolderSettings> & { showRibbonIcons?: boolean })
+      | (Partial<ExternalFolderSettings> & { showRibbonIcons?: boolean; watchedFolder?: string })
       | null;
     this.settings = { ...DEFAULT_SETTINGS, ...(saved ?? {}) };
     if (!this.settings.importedFiles) this.settings.importedFiles = {};
+
     // Migrate the old boolean showRibbonIcons flag (pre-2.0.9) to ribbonMode.
     if (saved && typeof saved.showRibbonIcons === "boolean" && saved.ribbonMode === undefined) {
       this.settings.ribbonMode = saved.showRibbonIcons ? "spread" : "hidden";
+    }
+
+    // Migrate the pre-2.1.0 single watchedFolder string to the watchedFolders list.
+    if (saved && !Array.isArray(saved.watchedFolders)) {
+      const legacy = typeof saved.watchedFolder === "string" ? saved.watchedFolder : "";
+      this.settings.watchedFolders = legacy.trim() ? [legacy] : [];
+      // Import records used to be keyed by bare relative path; namespace them
+      // with the single external source so they stay valid.
+      const source = this.settings.watchedFolders.find((f) => this.isExternalPath(f));
+      if (source && Object.keys(this.settings.importedFiles).length > 0) {
+        const namespaced: Record<string, number> = {};
+        for (const [key, sig] of Object.entries(this.settings.importedFiles)) {
+          namespaced[`${source.trim()}\n${key}`] = sig;
+        }
+        this.settings.importedFiles = namespaced;
+        void this.saveSettings();
+      }
     }
   }
 
@@ -246,17 +272,35 @@ export default class ExternalFolderAutoImporterPlugin extends Plugin {
     return folder.trim().replace(/^\/+|\/+$/g, "");
   }
 
+  private isExternalPath(folder: string): boolean {
+    const value = folder.trim();
+    return value !== "/" && (value.startsWith("/") || /^[A-Za-z]:[\\/]/.test(value));
+  }
+
+  private externalSources(): string[] {
+    return this.settings.watchedFolders.map((f) => f.trim()).filter((f) => this.isExternalPath(f));
+  }
+
   private isExternalSource(): boolean {
-    const value = this.settings.watchedFolder.trim();
-    return value.startsWith("/") || /^[A-Za-z]:[\\/]/.test(value);
+    return this.externalSources().length > 0;
   }
 
   private getImportFolder(): string {
     return this.normalizeFolder(this.settings.vaultImportFolder || "Inbox");
   }
 
-  private getEffectiveVaultFolder(): string {
-    return this.isExternalSource() ? this.getImportFolder() : this.normalizeFolder(this.settings.watchedFolder);
+  // Vault paths whose new files should be opened automatically. In external
+  // mode this is the import folder; vault-mode entries add their own
+  // prefixes; an empty string entry means the whole vault.
+  private watchedVaultPrefixes(): string[] {
+    const prefixes: string[] = [];
+    if (this.isExternalSource()) prefixes.push(this.getImportFolder());
+    for (const raw of this.settings.watchedFolders) {
+      const value = raw.trim();
+      if (!value || this.isExternalPath(value)) continue;
+      prefixes.push(value === "/" ? "" : this.normalizeFolder(value));
+    }
+    return prefixes;
   }
 
   private extensionList(): string[] {
@@ -286,13 +330,13 @@ export default class ExternalFolderAutoImporterPlugin extends Plugin {
       return false;
     }
 
-    const folder = this.getEffectiveVaultFolder();
-    if (!folder) return true; // an explicit "/" means the whole vault
-    return file.path.startsWith(folder + "/");
+    const prefixes = this.watchedVaultPrefixes();
+    if (prefixes.includes("")) return true; // an explicit "/" means the whole vault
+    return prefixes.some((prefix) => file.path.startsWith(prefix + "/"));
   }
 
   private isConfigured(): boolean {
-    return this.settings.watchedFolder.trim().length > 0;
+    return this.settings.watchedFolders.some((f) => f.trim().length > 0);
   }
 
   private onFileCreated(file: TAbstractFile): void {
@@ -408,116 +452,118 @@ export default class ExternalFolderAutoImporterPlugin extends Plugin {
   private async scanExternal(openNew: boolean): Promise<string[]> {
     if (!Platform.isDesktop) return [];
 
-    const source = this.settings.watchedFolder.trim();
-    if (!this.isExternalSource() || !source) return [];
+    if (!this.isExternalSource()) return [];
     if (this.scanning) {
       void this.debug("scan skipped: already running");
       return [];
     }
     this.scanning = true;
     try {
-      return await this.runScan(openNew, source);
+      return await this.runScan(openNew);
     } finally {
       this.scanning = false;
     }
   }
 
-  private async runScan(openNew: boolean, source: string): Promise<string[]> {
-    void this.debug(`scanExternal start; openNew=${openNew}; source=${source}`);
-
-    const walked = await this.walkExternal(source, this.settings.recursive, "");
-    if (walked === null) {
-      void this.debug(`scan aborted: source not readable: ${source}`);
-      return [];
-    }
-    const entries = walked;
-    void this.debug(`walk ok; entries=${entries.length}`);
-
+  private async runScan(openNew: boolean): Promise<string[]> {
     const imported = { ...(this.settings.importedFiles ?? {}) };
     const exts = this.extensionList();
     const isFirstRun = Object.keys(this.settings.importedFiles ?? {}).length === 0;
     let changed = false;
     const newPaths: string[] = [];
 
-    // Prune records of files that no longer exist in the external folder,
-    // so data.json does not grow without bound.
-    const present = new Set(entries.map((entry) => entry.rel));
-    for (const key of Object.keys(imported)) {
-      if (!present.has(key)) {
-        delete imported[key];
-        changed = true;
-      }
-    }
-
-    const candidates: { entry: ExternalEntry; signature: number; stable: boolean }[] = [];
-    for (const entry of entries) {
-      const rel = entry.rel;
-      if (this.shouldIgnore(rel)) continue;
-
-      const ext = rel.includes(".") ? rel.split(".").pop()!.toLowerCase() : "";
-      if (exts.length > 0 && !exts.includes(ext)) continue;
-
-      const signature = Math.round(entry.mtimeMs);
-      if (imported[rel] === signature) continue;
-
-      if (!openNew && isFirstRun && !this.settings.importHistoryOnFirstRun) {
-        imported[rel] = signature;
-        changed = true;
+    for (const source of this.externalSources()) {
+      const walked = await this.walkExternal(source, this.settings.recursive, "");
+      if (walked === null) {
+        void this.debug(`scan aborted: source not readable: ${source}`);
         continue;
       }
+      const entries = walked;
+      void this.debug(`walk ok; source=${source}; entries=${entries.length}`);
 
-      candidates.push({ entry, signature, stable: !openNew });
-    }
-
-    // Stability checks run concurrently instead of a serial 700 ms wait per file.
-    if (openNew && candidates.length > 0) {
-      await Promise.all(
-        candidates.map(async (candidate) => {
-          await new Promise((resolve) => window.setTimeout(resolve, 700));
-          try {
-            const again = await fsp.stat(candidate.entry.abs);
-            candidate.stable =
-              again.size === candidate.entry.size &&
-              Math.round(again.mtimeMs) === candidate.signature;
-          } catch {
-            candidate.stable = false;
-          }
-        }),
-      );
-    }
-
-    for (const candidate of candidates) {
-      if (!candidate.stable) {
-        void this.debug(`unstable, skip: ${candidate.entry.rel}`);
-        continue;
+      // Import records are namespaced per source folder so the same relative
+      // path in different folders never collides. Prune only this source's keys.
+      const prefix = `${source}\n`;
+      const present = new Set(entries.map((entry) => entry.rel));
+      for (const key of Object.keys(imported)) {
+        if (key.startsWith(prefix) && !present.has(key.slice(prefix.length))) {
+          delete imported[key];
+          changed = true;
+        }
       }
 
-      const rel = candidate.entry.rel;
-      const folder = this.getImportFolder();
-      const destRel = folder ? `${folder}/${rel}` : rel;
-      const existing = this.app.vault.getAbstractFileByPath(destRel);
-      let targetRel = destRel;
+      const candidates: { entry: ExternalEntry; signature: number; stable: boolean; key: string }[] =
+        [];
+      for (const entry of entries) {
+        const rel = entry.rel;
+        if (this.shouldIgnore(rel)) continue;
 
-      if (existing) {
-        if (this.settings.conflictPolicy === "skip") {
-          void this.debug(`conflict skip: ${rel}`);
+        const ext = rel.includes(".") ? rel.split(".").pop()!.toLowerCase() : "";
+        if (exts.length > 0 && !exts.includes(ext)) continue;
+
+        const signature = Math.round(entry.mtimeMs);
+        const key = `${source}\n${rel}`;
+        if (imported[key] === signature) continue;
+
+        if (!openNew && isFirstRun && !this.settings.importHistoryOnFirstRun) {
+          imported[key] = signature;
+          changed = true;
           continue;
         }
-        if (this.settings.conflictPolicy === "rename") {
-          targetRel = this.uniqueDestRel(destRel);
-        }
+
+        candidates.push({ entry, signature, stable: !openNew, key });
       }
 
-      try {
-        await this.ensureVaultFolder(this.parentFolder(targetRel));
-        const adapter = this.app.vault.adapter as FileSystemAdapter;
-        await fsp.copyFile(candidate.entry.abs, adapter.getFullPath(targetRel));
-        imported[rel] = candidate.signature;
-        changed = true;
-        newPaths.push(targetRel);
-        void this.debug(`imported: ${rel} -> ${targetRel}`);
-      } catch (error) {
-        this.reportError(`导入失败 ${rel}`, error);
+      // Stability checks run concurrently instead of a serial 700 ms wait per file.
+      if (openNew && candidates.length > 0) {
+        await Promise.all(
+          candidates.map(async (candidate) => {
+            await new Promise((resolve) => window.setTimeout(resolve, 700));
+            try {
+              const again = await fsp.stat(candidate.entry.abs);
+              candidate.stable =
+                again.size === candidate.entry.size &&
+                Math.round(again.mtimeMs) === candidate.signature;
+            } catch {
+              candidate.stable = false;
+            }
+          }),
+        );
+      }
+
+      for (const candidate of candidates) {
+        if (!candidate.stable) {
+          void this.debug(`unstable, skip: ${candidate.entry.rel}`);
+          continue;
+        }
+
+        const rel = candidate.entry.rel;
+        const folder = this.getImportFolder();
+        const destRel = folder ? `${folder}/${rel}` : rel;
+        const existing = this.app.vault.getAbstractFileByPath(destRel);
+        let targetRel = destRel;
+
+        if (existing) {
+          if (this.settings.conflictPolicy === "skip") {
+            void this.debug(`conflict skip: ${rel}`);
+            continue;
+          }
+          if (this.settings.conflictPolicy === "rename") {
+            targetRel = this.uniqueDestRel(destRel);
+          }
+        }
+
+        try {
+          await this.ensureVaultFolder(this.parentFolder(targetRel));
+          const adapter = this.app.vault.adapter as FileSystemAdapter;
+          await fsp.copyFile(candidate.entry.abs, adapter.getFullPath(targetRel));
+          imported[candidate.key] = candidate.signature;
+          changed = true;
+          newPaths.push(targetRel);
+          void this.debug(`imported: ${source} :: ${rel} -> ${targetRel}`);
+        } catch (error) {
+          this.reportError(`导入失败 ${rel}`, error);
+        }
       }
     }
 
@@ -568,7 +614,6 @@ export default class ExternalFolderAutoImporterPlugin extends Plugin {
     if (this.lastOpened?.path === file.path && now - this.lastOpened.at < 3000) {
       return;
     }
-    this.lastOpened = { path: file.path, at: now };
 
     let leaf: WorkspaceLeaf;
     if (forceNewTab || this.settings.openInNewTab) {
@@ -580,6 +625,9 @@ export default class ExternalFolderAutoImporterPlugin extends Plugin {
     }
 
     await leaf.openFile(file, { active: true });
+    // Record the dedupe timestamp only after a successful open, so a failed
+    // open (e.g. file locked) does not block a retry within the window.
+    this.lastOpened = { path: file.path, at: Date.now() };
 
     if (this.settings.openInPreview && leaf.view instanceof MarkdownView) {
       const state = leaf.view.getState();
@@ -605,10 +653,18 @@ export default class ExternalFolderAutoImporterPlugin extends Plugin {
         : "External Folder Auto-Importer：已恢复扫描目录",
     );
     void this.debug(`scan paused=${this.scanPaused}`);
+    const scanTitle = this.scanPaused ? "恢复扫描目录" : "暂停扫描目录（本次运行有效）";
     if (this.scanRibbonEl) {
-      const title = this.scanPaused ? "恢复扫描目录" : "暂停扫描目录（本次运行有效）";
-      this.scanRibbonEl.title = title;
-      this.scanRibbonEl.setAttribute("aria-label", title);
+      this.scanRibbonEl.title = scanTitle;
+      this.scanRibbonEl.setAttribute("aria-label", scanTitle);
+    }
+    if (this.menuRibbonEl) {
+      const menuTitle = this.scanPaused
+        ? "External Folder Auto-Importer（扫描已暂停，点击恢复）"
+        : "External Folder Auto-Importer 快捷操作";
+      setIcon(this.menuRibbonEl, this.scanPaused ? "efai-ear-paused" : "efai-ear");
+      this.menuRibbonEl.title = menuTitle;
+      this.menuRibbonEl.setAttribute("aria-label", menuTitle);
     }
   }
 
@@ -755,41 +811,77 @@ class ExternalFolderSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName("监听文件夹")
-      .setDesc("留空表示不监听；填 / 表示整个 vault；也可填 vault 内相对路径或外部绝对路径（外部目录模式仅桌面端可用）。")
-      .addText((text) =>
-        text
-          .setPlaceholder("Inbox、/（整个 vault）或 /绝对路径")
-          .setValue(this.plugin.settings.watchedFolder)
-          .onChange((value) => {
+      .setDesc(
+        "留空表示不监听。每行一个：vault 内相对路径、/（整个 vault）或外部绝对路径（外部目录模式仅桌面端可用）；外部目录统一导入到下方目录，重名按冲突策略处理。",
+      )
+      .addExtraButton((button) =>
+        button
+          .setIcon("plus-circle")
+          .setTooltip("添加监听文件夹")
+          .onClick(() => {
             this.applyChange(() => {
-              this.plugin.settings.watchedFolder = value;
-            });
-            }),
-      )
-      .addExtraButton((button) =>
-        button
-          .setIcon("folder")
-          .setTooltip("选择 vault 目录")
-          .onClick(() => {
-            new FolderSuggestModal(this.app, (path) => {
-              this.applyChange(() => {
-                this.plugin.settings.watchedFolder = path;
-              }, true);
-            }).open();
-          }),
-      )
-      .addExtraButton((button) =>
-        button
-          .setIcon("hard-drive")
-          .setTooltip("选择外部文件夹（桌面端）")
-          .onClick(() => {
-            void this.plugin.pickExternalFolder((path) => {
-              this.applyChange(() => {
-                this.plugin.settings.watchedFolder = path;
-              }, true);
-            });
+              this.plugin.settings.watchedFolders.push("");
+            }, true);
           }),
       );
+
+    const watchedContainer = containerEl.createDiv();
+    const renderWatchedFolders = (): void => {
+      watchedContainer.empty();
+      const folders = this.plugin.settings.watchedFolders;
+      if (folders.length === 0) {
+        new Setting(watchedContainer).setDesc("（未添加监听文件夹）");
+      }
+      folders.forEach((folder, index) => {
+        new Setting(watchedContainer)
+          .setName(`文件夹 ${index + 1}`)
+          .addText((text) =>
+            text
+              .setPlaceholder("Inbox、/（整个 vault）或 /绝对路径")
+              .setValue(folder)
+              .onChange((value) => {
+                this.applyChange(() => {
+                  folders[index] = value;
+                });
+              }),
+          )
+          .addExtraButton((button) =>
+            button
+              .setIcon("folder")
+              .setTooltip("选择 vault 目录")
+              .onClick(() => {
+                new FolderSuggestModal(this.app, (path) => {
+                  this.applyChange(() => {
+                    folders[index] = path;
+                  }, true);
+                }).open();
+              }),
+          )
+          .addExtraButton((button) =>
+            button
+              .setIcon("hard-drive")
+              .setTooltip("选择外部文件夹（桌面端）")
+              .onClick(() => {
+                void this.plugin.pickExternalFolder((path) => {
+                  this.applyChange(() => {
+                    folders[index] = path;
+                  }, true);
+                });
+              }),
+          )
+          .addExtraButton((button) =>
+            button
+              .setIcon("circle-x")
+              .setTooltip("移除")
+              .onClick(() => {
+                this.applyChange(() => {
+                  folders.splice(index, 1);
+                }, true);
+              }),
+          );
+      });
+    };
+    renderWatchedFolders();
 
     new Setting(containerEl)
       .setName("导入到 vault 的目录")

@@ -27,6 +27,15 @@ jobs:
         with:
           node-version: 20
 
+      - name: Check manifest version matches tag
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VERSION="$(node -p "require('./manifest.json').version")"
+          if [ "$VERSION" != "$TAG" ]; then
+            echo "manifest.json version ($VERSION) does not match tag ($TAG)"
+            exit 1
+          fi
+
       - run: npm ci
 
       - run: npm run build
