@@ -50,7 +50,7 @@ var DEFAULT_SETTINGS = {
   ribbonMode: "spread",
   importedFiles: {}
 };
-var EAR_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="svg-icon"><path d="M8.2 4.2 C5.2 6.2 4.6 10 6.2 14 C8 18.4 10.8 21.2 13.8 20.6 C16.4 20.1 17.2 17.4 15.6 15.4"/><path d="M10.8 8.2 C9.8 9.8 9.8 11.8 10.9 13.6"/></svg>';
+var EAR_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8.2 4.2 C5.2 6.2 4.6 10 6.2 14 C8 18.4 10.8 21.2 13.8 20.6 C16.4 20.1 17.2 17.4 15.6 15.4"/><path d="M10.8 8.2 C9.8 9.8 9.8 11.8 10.9 13.6"/></svg>';
 var ExternalFolderAutoImporterPlugin = class extends import_obsidian.Plugin {
   constructor() {
     super(...arguments);
@@ -101,13 +101,12 @@ var ExternalFolderAutoImporterPlugin = class extends import_obsidian.Plugin {
       );
       this.addRibbonIcon("rotate-ccw", "\u91CD\u7F6E\u5BFC\u5165\u8BB0\u5F55", () => void this.commandResetImportState());
     } else if (this.settings.ribbonMode === "menu") {
-      const menuBtn = this.addRibbonIcon(
-        "ear-off",
+      (0, import_obsidian.addIcon)("efai-ear", EAR_SVG);
+      this.addRibbonIcon(
+        "efai-ear",
         "External Folder Auto-Importer \u5FEB\u6377\u64CD\u4F5C",
         (evt) => this.showRibbonMenu(evt)
       );
-      menuBtn.empty();
-      menuBtn.insertAdjacentHTML("beforeend", EAR_SVG);
     }
     this.registerEvent(
       this.app.vault.on("create", (file) => {
@@ -161,9 +160,8 @@ var ExternalFolderAutoImporterPlugin = class extends import_obsidian.Plugin {
     const saved = await this.loadData();
     this.settings = { ...DEFAULT_SETTINGS, ...saved ?? {} };
     if (!this.settings.importedFiles) this.settings.importedFiles = {};
-    const legacy = saved;
-    if (legacy && typeof legacy.showRibbonIcons === "boolean" && legacy.ribbonMode === void 0) {
-      this.settings.ribbonMode = legacy.showRibbonIcons ? "spread" : "hidden";
+    if (saved && typeof saved.showRibbonIcons === "boolean" && saved.ribbonMode === void 0) {
+      this.settings.ribbonMode = saved.showRibbonIcons ? "spread" : "hidden";
     }
   }
   async saveSettings() {

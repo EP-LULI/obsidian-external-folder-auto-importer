@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.0.10
+
+- Ribbon menu icon is now registered through Obsidian's official `addIcon` API instead of injecting SVG into the DOM.
+- Removed an unnecessary type assertion in settings migration.
+
+
 ## 2.0.9
 
 - Sidebar shortcuts: new "Sidebar shortcuts" setting with three modes — spread (four separate icons), collapsed into a single menu (custom hand-drawn ear icon, no slash), or hidden.

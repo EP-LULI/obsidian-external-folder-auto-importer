@@ -1,5 +1,6 @@
 import { promises as fsp } from "fs";
 import {
+  addIcon,
   App,
   FileSystemAdapter,
   FuzzySuggestModal,
@@ -87,7 +88,7 @@ interface ElectronBridge {
 // Original hand-drawn ear icon (final choice, no slash, no dependency on Obsidian's icon set).
 const EAR_SVG =
   '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
-  'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="svg-icon">' +
+  'stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
   '<path d="M8.2 4.2 C5.2 6.2 4.6 10 6.2 14 C8 18.4 10.8 21.2 13.8 20.6 C16.4 20.1 17.2 17.4 15.6 15.4"/>' +
   '<path d="M10.8 8.2 C9.8 9.8 9.8 11.8 10.9 13.6"/>' +
   "</svg>";
@@ -147,14 +148,10 @@ export default class ExternalFolderAutoImporterPlugin extends Plugin {
       );
       this.addRibbonIcon("rotate-ccw", "重置导入记录", () => void this.commandResetImportState());
     } else if (this.settings.ribbonMode === "menu") {
-      const menuBtn = this.addRibbonIcon(
-        "ear-off",
-        "External Folder Auto-Importer 快捷操作",
-        (evt: MouseEvent) => this.showRibbonMenu(evt),
+      addIcon("efai-ear", EAR_SVG);
+      this.addRibbonIcon("efai-ear", "External Folder Auto-Importer 快捷操作", (evt: MouseEvent) =>
+        this.showRibbonMenu(evt),
       );
-      // Replace the placeholder with a clean (slash-free) ear.
-      menuBtn.empty();
-      menuBtn.insertAdjacentHTML("beforeend", EAR_SVG);
     }
 
     this.registerEvent(
@@ -210,13 +207,14 @@ export default class ExternalFolderAutoImporterPlugin extends Plugin {
   }
 
   async loadSettings(): Promise<void> {
-    const saved = (await this.loadData()) as Partial<ExternalFolderSettings> | null;
+    const saved = (await this.loadData()) as
+      | (Partial<ExternalFolderSettings> & { showRibbonIcons?: boolean })
+      | null;
     this.settings = { ...DEFAULT_SETTINGS, ...(saved ?? {}) };
     if (!this.settings.importedFiles) this.settings.importedFiles = {};
     // Migrate the old boolean showRibbonIcons flag (pre-2.0.9) to ribbonMode.
-    const legacy = saved as { showRibbonIcons?: boolean; ribbonMode?: RibbonMode } | null;
-    if (legacy && typeof legacy.showRibbonIcons === "boolean" && legacy.ribbonMode === undefined) {
-      this.settings.ribbonMode = legacy.showRibbonIcons ? "spread" : "hidden";
+    if (saved && typeof saved.showRibbonIcons === "boolean" && saved.ribbonMode === undefined) {
+      this.settings.ribbonMode = saved.showRibbonIcons ? "spread" : "hidden";
     }
   }
 
