@@ -65,6 +65,19 @@ type ExternalEntry = {
   mtimeMs: number;
 };
 
+interface ElectronRemoteBridge {
+  shell: { openPath: (path: string) => Promise<string> };
+  dialog: {
+    showOpenDialog: (options: {
+      properties: string[];
+    }) => Promise<{ canceled: boolean; filePaths: string[] }>;
+  };
+}
+
+interface ElectronBridge {
+  remote: ElectronRemoteBridge;
+}
+
 export default class ExternalFolderAutoImporterPlugin extends Plugin {
   settings: ExternalFolderSettings = { ...DEFAULT_SETTINGS };
 
@@ -550,7 +563,7 @@ export default class ExternalFolderAutoImporterPlugin extends Plugin {
     }
 
     try {
-      const electron = (window as unknown as { require: (id: string) => any }).require("electron");
+      const electron = (window as unknown as { require: (id: string) => ElectronBridge }).require("electron");
       await electron.remote.shell.openPath(
         (this.app.vault.adapter as FileSystemAdapter).getFullPath(folder),
       );
@@ -566,7 +579,7 @@ export default class ExternalFolderAutoImporterPlugin extends Plugin {
     }
 
     try {
-      const electron = (window as unknown as { require: (id: string) => any }).require("electron");
+      const electron = (window as unknown as { require: (id: string) => ElectronBridge }).require("electron");
       const result = await electron.remote.dialog.showOpenDialog({
         properties: ["openDirectory"],
       });
@@ -608,6 +621,30 @@ class ExternalFolderSettingTab extends PluginSettingTab {
     this.plugin = plugin;
   }
 
+  /**
+   * Persist settings after mutation, optionally redrawing the tab.
+   * Keeps onChange callbacks synchronous so they satisfy void-return typings.
+   */
+  private applyChange(mutate: () => void, redraw = false): void {
+    mutate();
+    void this.plugin.saveSettings().then(
+      () => {
+        if (redraw) this.display();
+      },
+      () => {
+        if (redraw) this.display();
+      },
+    );
+  }
+
+  /**
+   * Declarative settings definitions are not adopted yet; the tab renders
+   * imperatively in display() to stay compatible with older Obsidian versions.
+   */
+  getSettingDefinitions(): [] {
+    return [];
+  }
+
   display(): void {
     const { containerEl } = this;
     containerEl.empty();
@@ -625,20 +662,21 @@ class ExternalFolderSettingTab extends PluginSettingTab {
         text
           .setPlaceholder("Inbox 或 /绝对路径/briefings")
           .setValue(this.plugin.settings.watchedFolder)
-          .onChange(async (value) => {
-            this.plugin.settings.watchedFolder = value;
-            await this.plugin.saveSettings();
-          }),
+          .onChange((value) => {
+            this.applyChange(() => {
+              this.plugin.settings.watchedFolder = value;
+            });
+            }),
       )
       .addExtraButton((button) =>
         button
           .setIcon("folder")
           .setTooltip("选择 vault 目录")
           .onClick(() => {
-            new FolderSuggestModal(this.app, async (path) => {
-              this.plugin.settings.watchedFolder = path;
-              await this.plugin.saveSettings();
-              this.display();
+            new FolderSuggestModal(this.app, (path) => {
+              this.applyChange(() => {
+                this.plugin.settings.watchedFolder = path;
+              }, true);
             }).open();
           }),
       )
@@ -647,10 +685,10 @@ class ExternalFolderSettingTab extends PluginSettingTab {
           .setIcon("hard-drive")
           .setTooltip("选择外部文件夹（桌面端）")
           .onClick(() => {
-            void this.plugin.pickExternalFolder(async (path) => {
-              this.plugin.settings.watchedFolder = path;
-              await this.plugin.saveSettings();
-              this.display();
+            void this.plugin.pickExternalFolder((path) => {
+              this.applyChange(() => {
+                this.plugin.settings.watchedFolder = path;
+              }, true);
             });
           }),
       );
@@ -662,20 +700,21 @@ class ExternalFolderSettingTab extends PluginSettingTab {
         text
           .setPlaceholder("Inbox")
           .setValue(this.plugin.settings.vaultImportFolder)
-          .onChange(async (value) => {
-            this.plugin.settings.vaultImportFolder = value;
-            await this.plugin.saveSettings();
-          }),
+          .onChange((value) => {
+            this.applyChange(() => {
+              this.plugin.settings.vaultImportFolder = value;
+            });
+            }),
       )
       .addExtraButton((button) =>
         button
           .setIcon("folder")
           .setTooltip("选择 vault 目录")
           .onClick(() => {
-            new FolderSuggestModal(this.app, async (path) => {
-              this.plugin.settings.vaultImportFolder = path;
-              await this.plugin.saveSettings();
-              this.display();
+            new FolderSuggestModal(this.app, (path) => {
+              this.applyChange(() => {
+                this.plugin.settings.vaultImportFolder = path;
+              }, true);
             }).open();
           }),
       );
@@ -687,10 +726,11 @@ class ExternalFolderSettingTab extends PluginSettingTab {
         text
           .setPlaceholder("md")
           .setValue(this.plugin.settings.extensions)
-          .onChange(async (value) => {
-            this.plugin.settings.extensions = value;
-            await this.plugin.saveSettings();
-          }),
+          .onChange((value) => {
+            this.applyChange(() => {
+              this.plugin.settings.extensions = value;
+            });
+            }),
       );
 
     new Setting(containerEl)
@@ -699,10 +739,11 @@ class ExternalFolderSettingTab extends PluginSettingTab {
       .addToggle((toggle) =>
         toggle
           .setValue(this.plugin.settings.recursive)
-          .onChange(async (value) => {
-            this.plugin.settings.recursive = value;
-            await this.plugin.saveSettings();
-          }),
+          .onChange((value) => {
+            this.applyChange(() => {
+              this.plugin.settings.recursive = value;
+            });
+            }),
       );
 
     new Setting(containerEl)
@@ -712,10 +753,11 @@ class ExternalFolderSettingTab extends PluginSettingTab {
         text
           .setPlaceholder("tmp, .DS_Store")
           .setValue(this.plugin.settings.ignorePatterns)
-          .onChange(async (value) => {
-            this.plugin.settings.ignorePatterns = value;
-            await this.plugin.saveSettings();
-          }),
+          .onChange((value) => {
+            this.applyChange(() => {
+              this.plugin.settings.ignorePatterns = value;
+            });
+            }),
       );
 
     new Setting(containerEl)
@@ -727,10 +769,11 @@ class ExternalFolderSettingTab extends PluginSettingTab {
           .addOption("overwrite", "覆盖")
           .addOption("rename", "另存为副本")
           .setValue(this.plugin.settings.conflictPolicy)
-          .onChange(async (value) => {
-            this.plugin.settings.conflictPolicy = value as ConflictPolicy;
-            await this.plugin.saveSettings();
-          }),
+          .onChange((value) => {
+            this.applyChange(() => {
+              this.plugin.settings.conflictPolicy = value as ConflictPolicy;
+            });
+            }),
       );
 
     new Setting(containerEl)
@@ -739,10 +782,11 @@ class ExternalFolderSettingTab extends PluginSettingTab {
       .addToggle((toggle) =>
         toggle
           .setValue(this.plugin.settings.openOnCreate)
-          .onChange(async (value) => {
-            this.plugin.settings.openOnCreate = value;
-            await this.plugin.saveSettings();
-          }),
+          .onChange((value) => {
+            this.applyChange(() => {
+              this.plugin.settings.openOnCreate = value;
+            });
+            }),
       );
 
     new Setting(containerEl)
@@ -751,10 +795,11 @@ class ExternalFolderSettingTab extends PluginSettingTab {
       .addToggle((toggle) =>
         toggle
           .setValue(this.plugin.settings.openAllOnCreate)
-          .onChange(async (value) => {
-            this.plugin.settings.openAllOnCreate = value;
-            await this.plugin.saveSettings();
-          }),
+          .onChange((value) => {
+            this.applyChange(() => {
+              this.plugin.settings.openAllOnCreate = value;
+            });
+            }),
       );
 
     new Setting(containerEl)
@@ -763,10 +808,11 @@ class ExternalFolderSettingTab extends PluginSettingTab {
       .addToggle((toggle) =>
         toggle
           .setValue(this.plugin.settings.openOnStartup)
-          .onChange(async (value) => {
-            this.plugin.settings.openOnStartup = value;
-            await this.plugin.saveSettings();
-          }),
+          .onChange((value) => {
+            this.applyChange(() => {
+              this.plugin.settings.openOnStartup = value;
+            });
+            }),
       );
 
     new Setting(containerEl)
@@ -776,10 +822,11 @@ class ExternalFolderSettingTab extends PluginSettingTab {
         text
           .setPlaceholder("1")
           .setValue(String(this.plugin.settings.startupCount))
-          .onChange(async (value) => {
+          .onChange((value) => {
             const parsed = Number.parseInt(value, 10);
-            this.plugin.settings.startupCount = Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
-            await this.plugin.saveSettings();
+            this.applyChange(() => {
+              this.plugin.settings.startupCount = Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
+            });
           }),
       );
 
@@ -790,11 +837,12 @@ class ExternalFolderSettingTab extends PluginSettingTab {
         text
           .setPlaceholder("5000")
           .setValue(String(this.plugin.settings.pollIntervalMs))
-          .onChange(async (value) => {
+          .onChange((value) => {
             const parsed = Number.parseInt(value, 10);
-            this.plugin.settings.pollIntervalMs =
-              Number.isFinite(parsed) && parsed >= 1000 ? parsed : 5000;
-            await this.plugin.saveSettings();
+            this.applyChange(() => {
+              this.plugin.settings.pollIntervalMs =
+                Number.isFinite(parsed) && parsed >= 1000 ? parsed : 5000;
+            });
           }),
       );
 
@@ -804,10 +852,11 @@ class ExternalFolderSettingTab extends PluginSettingTab {
       .addToggle((toggle) =>
         toggle
           .setValue(this.plugin.settings.importHistoryOnFirstRun)
-          .onChange(async (value) => {
-            this.plugin.settings.importHistoryOnFirstRun = value;
-            await this.plugin.saveSettings();
-          }),
+          .onChange((value) => {
+            this.applyChange(() => {
+              this.plugin.settings.importHistoryOnFirstRun = value;
+            });
+            }),
       );
 
     new Setting(containerEl)
@@ -816,10 +865,11 @@ class ExternalFolderSettingTab extends PluginSettingTab {
       .addToggle((toggle) =>
         toggle
           .setValue(this.plugin.settings.openInNewTab)
-          .onChange(async (value) => {
-            this.plugin.settings.openInNewTab = value;
-            await this.plugin.saveSettings();
-          }),
+          .onChange((value) => {
+            this.applyChange(() => {
+              this.plugin.settings.openInNewTab = value;
+            });
+            }),
       );
 
     new Setting(containerEl)
@@ -828,10 +878,11 @@ class ExternalFolderSettingTab extends PluginSettingTab {
       .addToggle((toggle) =>
         toggle
           .setValue(this.plugin.settings.openInPreview)
-          .onChange(async (value) => {
-            this.plugin.settings.openInPreview = value;
-            await this.plugin.saveSettings();
-          }),
+          .onChange((value) => {
+            this.applyChange(() => {
+              this.plugin.settings.openInPreview = value;
+            });
+            }),
       );
 
     new Setting(containerEl)
@@ -840,22 +891,24 @@ class ExternalFolderSettingTab extends PluginSettingTab {
       .addToggle((toggle) =>
         toggle
           .setValue(this.plugin.settings.showNotice)
-          .onChange(async (value) => {
-            this.plugin.settings.showNotice = value;
-            await this.plugin.saveSettings();
-          }),
+          .onChange((value) => {
+            this.applyChange(() => {
+              this.plugin.settings.showNotice = value;
+            });
+            }),
       );
 
     new Setting(containerEl)
       .setName("写入调试日志")
-      .setDesc("开启后写入 .obsidian/plugins/external-folder-auto-importer/debug.log，用于排查问题。")
+      .setDesc("开启后在插件数据目录写入 debug.log（位于配置文件夹下），用于排查问题。")
       .addToggle((toggle) =>
         toggle
           .setValue(this.plugin.settings.debugLog)
-          .onChange(async (value) => {
-            this.plugin.settings.debugLog = value;
-            await this.plugin.saveSettings();
-          }),
+          .onChange((value) => {
+            this.applyChange(() => {
+              this.plugin.settings.debugLog = value;
+            });
+            }),
       );
   }
 }

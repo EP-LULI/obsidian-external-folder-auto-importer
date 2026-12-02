@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.0.4
+
+- Fixed all `no-unsafe-*` lint warnings: the Electron bridge is now fully typed instead of `any`.
+- Settings `onChange` callbacks no longer return floating Promises.
+- Settings tab declares `getSettingDefinitions()` (declarative adoption pending; rendering stays imperative for backward compatibility).
+- Debug-log description no longer hardcodes the `.obsidian` config folder name.
+- Replaced the deprecated `builtin-modules` package with Node's built-in `node:module` list.
+
 ## 2.0.3
 
 - Replaced `vault.getAllFolders()` with a `getAllLoadedFiles()`-based filter so the plugin works on Obsidian versions as old as the declared `minAppVersion`.
