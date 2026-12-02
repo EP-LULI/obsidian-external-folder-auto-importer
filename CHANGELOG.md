@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.8
+
+- Fixed the scan crash on load: `import("fs/promises")` does not resolve in Obsidian's renderer. File-system access now goes through a static `fs` import (compiled to `require("fs")`), which restores importing, conflict handling, and debug logging.
+
 ## 2.0.7
 
 - A file that vanishes or is unreadable mid-scan is now skipped instead of aborting the whole scan.

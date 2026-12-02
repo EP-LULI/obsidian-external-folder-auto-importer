@@ -1,3 +1,4 @@
+import { promises as fsp } from "fs";
 import {
   App,
   FileSystemAdapter,
@@ -187,10 +188,9 @@ export default class ExternalFolderAutoImporterPlugin extends Plugin {
   private async debug(message: string): Promise<void> {
     if (!this.settings.debugLog || !Platform.isDesktop) return;
     try {
-      const fs = await import("fs/promises");
-      const adapter = this.app.vault.adapter as FileSystemAdapter;
+        const adapter = this.app.vault.adapter as FileSystemAdapter;
       const rel = `${this.app.vault.configDir}/plugins/external-folder-auto-importer/debug.log`;
-      await fs.appendFile(adapter.getFullPath(rel), `[${new Date().toISOString()}] ${message}\n`);
+      await fsp.appendFile(adapter.getFullPath(rel), `[${new Date().toISOString()}] ${message}\n`);
     } catch {
       // Debug logging must never break the plugin.
     }
@@ -330,13 +330,12 @@ export default class ExternalFolderAutoImporterPlugin extends Plugin {
     recursive: boolean,
     base: string,
   ): Promise<ExternalEntry[] | null> {
-    const fs = await import("fs/promises");
     const result: ExternalEntry[] = [];
     const dir = base ? `${root}/${base}` : root;
 
     let entries;
     try {
-      entries = await fs.readdir(dir, { withFileTypes: true });
+      entries = await fsp.readdir(dir, { withFileTypes: true });
     } catch {
       // An unreadable root aborts the whole scan (e.g. drive unmounted);
       // an unreadable subfolder is skipped without pruning its records.
@@ -357,7 +356,7 @@ export default class ExternalFolderAutoImporterPlugin extends Plugin {
       if (entry.name.startsWith(".")) continue;
 
       try {
-        const stat = await fs.stat(abs);
+        const stat = await fsp.stat(abs);
         result.push({ abs, rel, size: stat.size, mtimeMs: stat.mtimeMs });
       } catch {
         // File vanished or is unreadable mid-walk; skip it instead of
@@ -389,7 +388,6 @@ export default class ExternalFolderAutoImporterPlugin extends Plugin {
   private async runScan(openNew: boolean, source: string): Promise<void> {
     void this.debug(`scanExternal start; openNew=${openNew}; source=${source}`);
 
-    const fs = await import("fs/promises");
     const walked = await this.walkExternal(source, this.settings.recursive, "");
     if (walked === null) {
       void this.debug(`scan aborted: source not readable: ${source}`);
@@ -440,7 +438,7 @@ export default class ExternalFolderAutoImporterPlugin extends Plugin {
         candidates.map(async (candidate) => {
           await new Promise((resolve) => window.setTimeout(resolve, 700));
           try {
-            const again = await fs.stat(candidate.entry.abs);
+            const again = await fsp.stat(candidate.entry.abs);
             candidate.stable =
               again.size === candidate.entry.size &&
               Math.round(again.mtimeMs) === candidate.signature;
@@ -476,7 +474,7 @@ export default class ExternalFolderAutoImporterPlugin extends Plugin {
       try {
         await this.ensureVaultFolder(this.parentFolder(targetRel));
         const adapter = this.app.vault.adapter as FileSystemAdapter;
-        await fs.copyFile(candidate.entry.abs, adapter.getFullPath(targetRel));
+        await fsp.copyFile(candidate.entry.abs, adapter.getFullPath(targetRel));
         imported[rel] = candidate.signature;
         changed = true;
         newPaths.push(targetRel);
