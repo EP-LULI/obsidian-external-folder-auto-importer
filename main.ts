@@ -1,0 +1,809 @@
+import {
+  App,
+  FileSystemAdapter,
+  FuzzySuggestModal,
+  MarkdownView,
+  Notice,
+  Platform,
+  Plugin,
+  PluginSettingTab,
+  Setting,
+  TAbstractFile,
+  TFile,
+  TFolder,
+  WorkspaceLeaf,
+} from "obsidian";
+
+type ConflictPolicy = "skip" | "overwrite" | "rename";
+
+interface ExternalFolderSettings {
+  watchedFolder: string;
+  vaultImportFolder: string;
+  extensions: string;
+  recursive: boolean;
+  ignorePatterns: string;
+  openOnCreate: boolean;
+  openAllOnCreate: boolean;
+  openOnStartup: boolean;
+  startupCount: number;
+  openInNewTab: boolean;
+  openInPreview: boolean;
+  debounceMs: number;
+  pollIntervalMs: number;
+  importHistoryOnFirstRun: boolean;
+  conflictPolicy: ConflictPolicy;
+  showNotice: boolean;
+  debugLog: boolean;
+  importedFiles: Record<string, number>;
+}
+
+const DEFAULT_SETTINGS: ExternalFolderSettings = {
+  watchedFolder: "",
+  vaultImportFolder: "Inbox",
+  extensions: "md",
+  recursive: true,
+  ignorePatterns: "",
+  openOnCreate: true,
+  openAllOnCreate: false,
+  openOnStartup: true,
+  startupCount: 1,
+  openInNewTab: true,
+  openInPreview: true,
+  debounceMs: 1500,
+  pollIntervalMs: 5000,
+  importHistoryOnFirstRun: false,
+  conflictPolicy: "skip",
+  showNotice: true,
+  debugLog: false,
+  importedFiles: {},
+};
+
+type ExternalEntry = {
+  abs: string;
+  rel: string;
+  size: number;
+  mtimeMs: number;
+};
+
+export default class ExternalFolderAutoImporterPlugin extends Plugin {
+  settings: ExternalFolderSettings = { ...DEFAULT_SETTINGS };
+
+  private pendingPaths = new Set<string>();
+  private openTimer: number | null = null;
+  private lastOpened: { path: string; at: number } | null = null;
+  private suppressVaultOpens = false;
+  private initialScanDone = false;
+
+  async onload(): Promise<void> {
+    await this.loadSettings();
+    void this.debug(
+      `onload; external=${this.isExternalSource()}; desktop=${Platform.isDesktop}; version=${this.manifest.version}`,
+    );
+
+    this.addSettingTab(new ExternalFolderSettingTab(this.app, this));
+
+    this.addCommand({
+      id: "scan-now",
+      name: "立即扫描外部目录",
+      callback: async () => {
+        await this.scanExternal(true);
+        new Notice("External Folder Auto-Importer：扫描完成");
+      },
+    });
+
+    this.addCommand({
+      id: "reset-import-state",
+      name: "重置导入记录",
+      callback: async () => {
+        this.settings.importedFiles = {};
+        await this.saveSettings();
+        new Notice("External Folder Auto-Importer：导入记录已重置");
+      },
+    });
+
+    this.addCommand({
+      id: "open-import-folder",
+      name: "打开导入目录",
+      callback: () => void this.openImportFolder(),
+    });
+
+    this.registerEvent(
+      this.app.vault.on("create", (file: TAbstractFile) => {
+        this.onFileCreated(file);
+      }),
+    );
+
+    if (this.isExternalSource() && Platform.isDesktop) {
+      this.registerInterval(
+        window.setInterval(
+          () => {
+            if (this.initialScanDone) void this.scanExternal(true);
+          },
+          Math.max(1000, this.settings.pollIntervalMs),
+        ),
+      );
+    } else if (this.isExternalSource() && !Platform.isDesktop) {
+      new Notice("External Folder Auto-Importer：外部目录模式仅桌面端可用。");
+    }
+
+    this.app.workspace.onLayoutReady(async () => {
+      void this.debug("layout ready");
+      if (this.isExternalSource() && Platform.isDesktop) {
+        this.suppressVaultOpens = true;
+        try {
+          await this.scanExternal(false);
+          void this.debug("initial scan finished");
+        } catch (error) {
+          this.reportError("首次扫描失败", error);
+        }
+        this.initialScanDone = true;
+        window.setTimeout(() => {
+          this.suppressVaultOpens = false;
+        }, 3000);
+      }
+      if (this.settings.openOnStartup) {
+        try {
+          await this.openLatest(Math.max(1, this.settings.startupCount));
+          void this.debug("openLatest finished");
+        } catch (error) {
+          this.reportError("启动时打开文件失败", error);
+        }
+      }
+    });
+  }
+
+  onunload(): void {
+    if (this.openTimer !== null) {
+      window.clearTimeout(this.openTimer);
+      this.openTimer = null;
+    }
+    this.pendingPaths.clear();
+  }
+
+  async loadSettings(): Promise<void> {
+    const saved = (await this.loadData()) as Partial<ExternalFolderSettings> | null;
+    this.settings = { ...DEFAULT_SETTINGS, ...(saved ?? {}) };
+    if (!this.settings.importedFiles) this.settings.importedFiles = {};
+  }
+
+  async saveSettings(): Promise<void> {
+    await this.saveData(this.settings);
+  }
+
+  private async debug(message: string): Promise<void> {
+    if (!this.settings.debugLog || !Platform.isDesktop) return;
+    try {
+      const fs = await import("fs/promises");
+      const adapter = this.app.vault.adapter as FileSystemAdapter;
+      const rel = `${this.app.vault.configDir}/plugins/external-folder-auto-importer/debug.log`;
+      await fs.appendFile(adapter.getFullPath(rel), `[${new Date().toISOString()}] ${message}\n`);
+    } catch {
+      // Debug logging must never break the plugin.
+    }
+  }
+
+  private reportError(message: string, error: unknown): void {
+    console.error(`[External Folder Auto-Importer] ${message}`, error);
+    void this.debug(`${message}: ${String(error)}`);
+    if (this.settings.showNotice) {
+      new Notice(`External Folder Auto-Importer：${message}`);
+    }
+  }
+
+  private normalizeFolder(folder: string): string {
+    return folder.trim().replace(/^\/+|\/+$/g, "");
+  }
+
+  private isExternalSource(): boolean {
+    const value = this.settings.watchedFolder.trim();
+    return value.startsWith("/") || /^[A-Za-z]:[\\/]/.test(value);
+  }
+
+  private getImportFolder(): string {
+    return this.normalizeFolder(this.settings.vaultImportFolder || "Inbox");
+  }
+
+  private getEffectiveVaultFolder(): string {
+    return this.isExternalSource() ? this.getImportFolder() : this.normalizeFolder(this.settings.watchedFolder);
+  }
+
+  private extensionList(): string[] {
+    return this.settings.extensions
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+  }
+
+  private ignoreList(): string[] {
+    return this.settings.ignorePatterns
+      .split(/[,\n]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  private shouldIgnore(relPath: string): boolean {
+    const lower = relPath.toLowerCase();
+    return this.ignoreList().some((pattern) => lower.includes(pattern.toLowerCase()));
+  }
+
+  private isWatched(file: TFile): boolean {
+    const exts = this.extensionList();
+    if (exts.length > 0 && !exts.includes(file.extension.toLowerCase())) {
+      return false;
+    }
+
+    const folder = this.getEffectiveVaultFolder();
+    if (!folder) return true;
+    return file.path.startsWith(folder + "/");
+  }
+
+  private onFileCreated(file: TAbstractFile): void {
+    if (!this.settings.openOnCreate) return;
+    if (this.suppressVaultOpens) return;
+    if (!(file instanceof TFile)) return;
+    if (!this.isWatched(file)) return;
+
+    this.pendingPaths.add(file.path);
+
+    if (this.openTimer !== null) {
+      window.clearTimeout(this.openTimer);
+    }
+    this.openTimer = window.setTimeout(() => {
+      this.openTimer = null;
+      void this.flushPending();
+    }, Math.max(100, this.settings.debounceMs));
+  }
+
+  private async flushPending(): Promise<void> {
+    const paths = Array.from(this.pendingPaths);
+    this.pendingPaths.clear();
+
+    const files = paths
+      .map((path) => this.app.vault.getAbstractFileByPath(path))
+      .filter((f): f is TFile => f instanceof TFile)
+      .sort((a, b) => b.stat.mtime - a.stat.mtime);
+
+    if (files.length === 0) return;
+
+    if (this.settings.openAllOnCreate) {
+      for (const file of files) {
+        await this.openFile(file, true);
+      }
+      return;
+    }
+
+    await this.openFile(files[0]);
+  }
+
+  private parentFolder(path: string): string {
+    const parts = path.split("/").filter(Boolean);
+    parts.pop();
+    return parts.join("/");
+  }
+
+  private async ensureVaultFolder(folder: string): Promise<void> {
+    if (!folder) return;
+
+    let current = "";
+    for (const part of folder.split("/").filter(Boolean)) {
+      current = current ? `${current}/${part}` : part;
+      if (!this.app.vault.getAbstractFileByPath(current)) {
+        await this.app.vault.createFolder(current);
+      }
+    }
+  }
+
+  private uniqueDestRel(destRel: string): string {
+    const dot = destRel.lastIndexOf(".");
+    const base = dot > 0 ? destRel.slice(0, dot) : destRel;
+    const ext = dot > 0 ? destRel.slice(dot) : "";
+    let n = 2;
+    while (this.app.vault.getAbstractFileByPath(`${base} (${n})${ext}`)) {
+      n += 1;
+    }
+    return `${base} (${n})${ext}`;
+  }
+
+  private async walkExternal(root: string, recursive: boolean, base: string): Promise<ExternalEntry[]> {
+    const fs = await import("fs/promises");
+    const result: ExternalEntry[] = [];
+    const dir = base ? `${root}/${base}` : root;
+
+    let entries;
+    try {
+      entries = await fs.readdir(dir, { withFileTypes: true });
+    } catch {
+      return result;
+    }
+
+    for (const entry of entries) {
+      const abs = base ? `${root}/${base}/${entry.name}` : `${root}/${entry.name}`;
+      const rel = base ? `${base}/${entry.name}` : entry.name;
+
+      if (entry.isDirectory()) {
+        if (recursive) {
+          result.push(...(await this.walkExternal(root, recursive, rel)));
+        }
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      if (entry.name.startsWith(".")) continue;
+
+      const stat = await fs.stat(abs);
+      result.push({ abs, rel, size: stat.size, mtimeMs: stat.mtimeMs });
+    }
+
+    return result;
+  }
+
+  private async scanExternal(openNew: boolean): Promise<void> {
+    if (!Platform.isDesktop) return;
+
+    const source = this.settings.watchedFolder.trim();
+    if (!this.isExternalSource() || !source) return;
+    void this.debug(`scanExternal start; openNew=${openNew}; source=${source}`);
+
+    const fs = await import("fs/promises");
+    const entries = await this.walkExternal(source, this.settings.recursive, "");
+    void this.debug(`walk ok; entries=${entries.length}`);
+
+    const imported = { ...(this.settings.importedFiles ?? {}) };
+    const exts = this.extensionList();
+    const isFirstRun = Object.keys(this.settings.importedFiles ?? {}).length === 0;
+    let changed = false;
+    const newPaths: string[] = [];
+
+    for (const entry of entries) {
+      const rel = entry.rel;
+      if (this.shouldIgnore(rel)) continue;
+
+      const ext = rel.includes(".") ? rel.split(".").pop()!.toLowerCase() : "";
+      if (exts.length > 0 && !exts.includes(ext)) continue;
+
+      const signature = Math.round(entry.mtimeMs);
+      if (imported[rel] === signature) continue;
+
+      if (!openNew && isFirstRun && !this.settings.importHistoryOnFirstRun) {
+        imported[rel] = signature;
+        changed = true;
+        continue;
+      }
+
+      if (openNew) {
+        await new Promise((resolve) => window.setTimeout(resolve, 700));
+        try {
+          const again = await fs.stat(entry.abs);
+          if (again.size !== entry.size || Math.round(again.mtimeMs) !== signature) {
+            void this.debug(`unstable, skip: ${rel}`);
+            continue;
+          }
+        } catch {
+          continue;
+        }
+      }
+
+      const folder = this.getImportFolder();
+      const destRel = folder ? `${folder}/${rel}` : rel;
+      const existing = this.app.vault.getAbstractFileByPath(destRel);
+      let targetRel = destRel;
+
+      if (existing) {
+        if (this.settings.conflictPolicy === "skip") {
+          void this.debug(`conflict skip: ${rel}`);
+          continue;
+        }
+        if (this.settings.conflictPolicy === "rename") {
+          targetRel = this.uniqueDestRel(destRel);
+        }
+      }
+
+      try {
+        await this.ensureVaultFolder(this.parentFolder(targetRel));
+        const adapter = this.app.vault.adapter as FileSystemAdapter;
+        await fs.copyFile(entry.abs, adapter.getFullPath(targetRel));
+        imported[rel] = signature;
+        changed = true;
+        newPaths.push(targetRel);
+        void this.debug(`imported: ${rel} -> ${targetRel}`);
+      } catch (error) {
+        this.reportError(`导入失败 ${rel}`, error);
+      }
+    }
+
+    if (changed) {
+      this.settings.importedFiles = imported;
+      await this.saveSettings();
+    }
+
+    if (!openNew || newPaths.length === 0 || !this.settings.openOnCreate) return;
+
+    const files = newPaths
+      .map((path) => this.app.vault.getAbstractFileByPath(path))
+      .filter((f): f is TFile => f instanceof TFile)
+      .sort((a, b) => b.stat.mtime - a.stat.mtime);
+
+    if (this.settings.openAllOnCreate) {
+      for (const file of files) {
+        await this.openFile(file, true);
+      }
+      return;
+    }
+
+    await this.openFile(files[0]);
+  }
+
+  private async openLatest(count: number): Promise<void> {
+    const files = this.app.vault
+      .getFiles()
+      .filter((f): f is TFile => f instanceof TFile && this.isWatched(f))
+      .sort((a, b) => b.stat.mtime - a.stat.mtime)
+      .slice(0, Math.max(1, count));
+
+    if (files.length === 0) {
+      if (this.settings.showNotice) {
+        new Notice("External Folder Auto-Importer：导入目录内没有找到文件。");
+      }
+      return;
+    }
+
+    for (let i = 0; i < files.length; i += 1) {
+      await this.openFile(files[i], i > 0 || this.settings.openInNewTab);
+    }
+  }
+
+  private async openFile(file: TFile, forceNewTab = false): Promise<void> {
+    const now = Date.now();
+    if (this.lastOpened?.path === file.path && now - this.lastOpened.at < 3000) {
+      return;
+    }
+    this.lastOpened = { path: file.path, at: now };
+
+    let leaf: WorkspaceLeaf;
+    if (forceNewTab || this.settings.openInNewTab) {
+      leaf = this.app.workspace.getLeaf("tab");
+    } else {
+      leaf =
+        this.app.workspace.getActiveViewOfType(MarkdownView)?.leaf ??
+        this.app.workspace.getLeaf(false);
+    }
+
+    await leaf.openFile(file, { active: true });
+
+    if (this.settings.openInPreview && leaf.view instanceof MarkdownView) {
+      const state = leaf.view.getState();
+      await leaf.setViewState({
+        type: "markdown",
+        state: { ...state, mode: "preview" },
+      });
+      void this.debug(`opened ${file.path} in preview`);
+    } else {
+      void this.debug(`opened ${file.path} in source/non-markdown`);
+    }
+
+    if (this.settings.showNotice) {
+      new Notice(`已打开：${file.basename}`);
+    }
+  }
+
+  private async openImportFolder(): Promise<void> {
+    const folder = this.getImportFolder();
+    if (!folder) {
+      new Notice("External Folder Auto-Importer：请先设置导入目录");
+      return;
+    }
+
+    await this.ensureVaultFolder(folder);
+
+    if (!Platform.isDesktop) {
+      new Notice("External Folder Auto-Importer：打开目录仅桌面端可用");
+      return;
+    }
+
+    try {
+      const electron = (window as unknown as { require: (id: string) => any }).require("electron");
+      await electron.remote.shell.openPath(
+        (this.app.vault.adapter as FileSystemAdapter).getFullPath(folder),
+      );
+    } catch (error) {
+      this.reportError("打开导入目录失败", error);
+    }
+  }
+
+  async pickExternalFolder(onPick: (path: string) => void): Promise<void> {
+    if (!Platform.isDesktop) {
+      new Notice("External Folder Auto-Importer：外部目录选择仅桌面端可用");
+      return;
+    }
+
+    try {
+      const electron = (window as unknown as { require: (id: string) => any }).require("electron");
+      const result = await electron.remote.dialog.showOpenDialog({
+        properties: ["openDirectory"],
+      });
+      if (!result.canceled && result.filePaths?.length > 0) {
+        onPick(result.filePaths[0]);
+      }
+    } catch (error) {
+      this.reportError("无法打开文件夹选择器", error);
+    }
+  }
+}
+
+class FolderSuggestModal extends FuzzySuggestModal<TFolder> {
+  private onChoose: (path: string) => void;
+
+  constructor(app: App, onChoose: (path: string) => void) {
+    super(app);
+    this.onChoose = onChoose;
+  }
+
+  getItems(): TFolder[] {
+    return this.app.vault.getAllFolders();
+  }
+
+  getItemText(item: TFolder): string {
+    return item.path;
+  }
+
+  onChooseItem(item: TFolder): void {
+    this.onChoose(item.path);
+  }
+}
+
+class ExternalFolderSettingTab extends PluginSettingTab {
+  plugin: ExternalFolderAutoImporterPlugin;
+
+  constructor(app: App, plugin: ExternalFolderAutoImporterPlugin) {
+    super(app, plugin);
+    this.plugin = plugin;
+  }
+
+  display(): void {
+    const { containerEl } = this;
+    containerEl.empty();
+    containerEl.createEl("h2", { text: "External Folder Auto-Importer" });
+    containerEl.createEl("p", {
+      text: "监听 vault 内或外部目录中的新文件，自动导入到 vault 并打开。外部目录模式仅桌面端可用。",
+    });
+
+    new Setting(containerEl)
+      .setName("监听文件夹")
+      .setDesc("可填 vault 内相对路径，也可填外部绝对路径。")
+      .addText((text) =>
+        text
+          .setPlaceholder("Inbox 或 /绝对路径/briefings")
+          .setValue(this.plugin.settings.watchedFolder)
+          .onChange(async (value) => {
+            this.plugin.settings.watchedFolder = value;
+            await this.plugin.saveSettings();
+          }),
+      )
+      .addExtraButton((button) =>
+        button
+          .setIcon("folder")
+          .setTooltip("选择 vault 目录")
+          .onClick(() => {
+            new FolderSuggestModal(this.app, async (path) => {
+              this.plugin.settings.watchedFolder = path;
+              await this.plugin.saveSettings();
+              this.display();
+            }).open();
+          }),
+      )
+      .addExtraButton((button) =>
+        button
+          .setIcon("hard-drive")
+          .setTooltip("选择外部文件夹（桌面端）")
+          .onClick(() => {
+            void this.plugin.pickExternalFolder(async (path) => {
+              this.plugin.settings.watchedFolder = path;
+              await this.plugin.saveSettings();
+              this.display();
+            });
+          }),
+      );
+
+    new Setting(containerEl)
+      .setName("导入到 vault 的目录")
+      .setDesc("外部目录模式下，新文件会复制到这里再打开。")
+      .addText((text) =>
+        text
+          .setPlaceholder("Inbox")
+          .setValue(this.plugin.settings.vaultImportFolder)
+          .onChange(async (value) => {
+            this.plugin.settings.vaultImportFolder = value;
+            await this.plugin.saveSettings();
+          }),
+      )
+      .addExtraButton((button) =>
+        button
+          .setIcon("folder")
+          .setTooltip("选择 vault 目录")
+          .onClick(() => {
+            new FolderSuggestModal(this.app, async (path) => {
+              this.plugin.settings.vaultImportFolder = path;
+              await this.plugin.saveSettings();
+              this.display();
+            }).open();
+          }),
+      );
+
+    new Setting(containerEl)
+      .setName("文件扩展名")
+      .setDesc("逗号分隔，例如 md,txt；留空表示不限制扩展名。")
+      .addText((text) =>
+        text
+          .setPlaceholder("md")
+          .setValue(this.plugin.settings.extensions)
+          .onChange(async (value) => {
+            this.plugin.settings.extensions = value;
+            await this.plugin.saveSettings();
+          }),
+      );
+
+    new Setting(containerEl)
+      .setName("递归监听子目录")
+      .setDesc("关闭时只监听监听文件夹的第一层。")
+      .addToggle((toggle) =>
+        toggle
+          .setValue(this.plugin.settings.recursive)
+          .onChange(async (value) => {
+            this.plugin.settings.recursive = value;
+            await this.plugin.saveSettings();
+          }),
+      );
+
+    new Setting(containerEl)
+      .setName("忽略规则")
+      .setDesc("逗号或换行分隔；路径中包含任一关键词的文件会被跳过。")
+      .addTextArea((text) =>
+        text
+          .setPlaceholder("tmp, .DS_Store")
+          .setValue(this.plugin.settings.ignorePatterns)
+          .onChange(async (value) => {
+            this.plugin.settings.ignorePatterns = value;
+            await this.plugin.saveSettings();
+          }),
+      );
+
+    new Setting(containerEl)
+      .setName("同名文件冲突策略")
+      .setDesc("目标文件已存在时：跳过、覆盖，或另存为带编号的副本。")
+      .addDropdown((dropdown) =>
+        dropdown
+          .addOption("skip", "跳过（保留 vault 文件）")
+          .addOption("overwrite", "覆盖")
+          .addOption("rename", "另存为副本")
+          .setValue(this.plugin.settings.conflictPolicy)
+          .onChange(async (value) => {
+            this.plugin.settings.conflictPolicy = value as ConflictPolicy;
+            await this.plugin.saveSettings();
+          }),
+      );
+
+    new Setting(containerEl)
+      .setName("新文件时自动打开")
+      .setDesc("导入完成后自动打开新文件。")
+      .addToggle((toggle) =>
+        toggle
+          .setValue(this.plugin.settings.openOnCreate)
+          .onChange(async (value) => {
+            this.plugin.settings.openOnCreate = value;
+            await this.plugin.saveSettings();
+          }),
+      );
+
+    new Setting(containerEl)
+      .setName("批量导入时打开全部")
+      .setDesc("关闭时只打开修改时间最新的一个。")
+      .addToggle((toggle) =>
+        toggle
+          .setValue(this.plugin.settings.openAllOnCreate)
+          .onChange(async (value) => {
+            this.plugin.settings.openAllOnCreate = value;
+            await this.plugin.saveSettings();
+          }),
+      );
+
+    new Setting(containerEl)
+      .setName("启动时打开最新文件")
+      .setDesc("Obsidian 布局就绪后打开导入目录内最近的文件。")
+      .addToggle((toggle) =>
+        toggle
+          .setValue(this.plugin.settings.openOnStartup)
+          .onChange(async (value) => {
+            this.plugin.settings.openOnStartup = value;
+            await this.plugin.saveSettings();
+          }),
+      );
+
+    new Setting(containerEl)
+      .setName("启动时打开数量")
+      .setDesc("大于 1 时，除第一个外其余会在新标签页打开。")
+      .addText((text) =>
+        text
+          .setPlaceholder("1")
+          .setValue(String(this.plugin.settings.startupCount))
+          .onChange(async (value) => {
+            const parsed = Number.parseInt(value, 10);
+            this.plugin.settings.startupCount = Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
+            await this.plugin.saveSettings();
+          }),
+      );
+
+    new Setting(containerEl)
+      .setName("外部目录轮询间隔（毫秒）")
+      .setDesc("仅外部目录生效；修改后需重启 Obsidian。")
+      .addText((text) =>
+        text
+          .setPlaceholder("5000")
+          .setValue(String(this.plugin.settings.pollIntervalMs))
+          .onChange(async (value) => {
+            const parsed = Number.parseInt(value, 10);
+            this.plugin.settings.pollIntervalMs =
+              Number.isFinite(parsed) && parsed >= 1000 ? parsed : 5000;
+            await this.plugin.saveSettings();
+          }),
+      );
+
+    new Setting(containerEl)
+      .setName("首次运行导入历史文件")
+      .setDesc("关闭时只记录已有文件，之后新生成的才导入；开启会把历史文件全部复制进 vault。")
+      .addToggle((toggle) =>
+        toggle
+          .setValue(this.plugin.settings.importHistoryOnFirstRun)
+          .onChange(async (value) => {
+            this.plugin.settings.importHistoryOnFirstRun = value;
+            await this.plugin.saveSettings();
+          }),
+      );
+
+    new Setting(containerEl)
+      .setName("在新标签页打开")
+      .setDesc("关闭时复用当前 Markdown 标签页。")
+      .addToggle((toggle) =>
+        toggle
+          .setValue(this.plugin.settings.openInNewTab)
+          .onChange(async (value) => {
+            this.plugin.settings.openInNewTab = value;
+            await this.plugin.saveSettings();
+          }),
+      );
+
+    new Setting(containerEl)
+      .setName("以阅读模式打开")
+      .setDesc("关闭时以源码/编辑模式打开。")
+      .addToggle((toggle) =>
+        toggle
+          .setValue(this.plugin.settings.openInPreview)
+          .onChange(async (value) => {
+            this.plugin.settings.openInPreview = value;
+            await this.plugin.saveSettings();
+          }),
+      );
+
+    new Setting(containerEl)
+      .setName("打开时显示通知")
+      .setDesc("每次自动打开文件后弹出 Obsidian 通知。")
+      .addToggle((toggle) =>
+        toggle
+          .setValue(this.plugin.settings.showNotice)
+          .onChange(async (value) => {
+            this.plugin.settings.showNotice = value;
+            await this.plugin.saveSettings();
+          }),
+      );
+
+    new Setting(containerEl)
+      .setName("写入调试日志")
+      .setDesc("开启后写入 .obsidian/plugins/external-folder-auto-importer/debug.log，用于排查问题。")
+      .addToggle((toggle) =>
+        toggle
+          .setValue(this.plugin.settings.debugLog)
+          .onChange(async (value) => {
+            this.plugin.settings.debugLog = value;
+            await this.plugin.saveSettings();
+          }),
+      );
+  }
+}

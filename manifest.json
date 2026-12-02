@@ -1,0 +1,10 @@
+{
+  "id": "external-folder-auto-importer",
+  "name": "External Folder Auto-Importer",
+  "version": "2.0.1",
+  "minAppVersion": "1.4.0",
+  "description": "Watch a vault or external folder, import new files into the vault, and open them automatically.",
+  "author": "luli",
+  "authorUrl": "",
+  "isDesktopOnly": false
+}
