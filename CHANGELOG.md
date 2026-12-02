@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.0.9
+
+- Sidebar shortcuts: new "Sidebar shortcuts" setting with three modes — spread (four separate icons), collapsed into a single menu (custom hand-drawn ear icon, no slash), or hidden.
+- Startup auto-open now opens exactly the files newly imported by the startup scan: N new files open N tabs, and nothing opens when nothing is new (previously it always opened the latest file regardless of new imports).
+- The "scan now" command and shortcut became a session pause toggle: pause/resume directory scanning for the current run only; scanning resumes automatically after Obsidian restarts.
+
+
 ## 2.0.8
 
 - Fixed the scan crash on load: `import("fs/promises")` does not resolve in Obsidian's renderer. File-system access now goes through a static `fs` import (compiled to `require("fs")`), which restores importing, conflict handling, and debug logging.

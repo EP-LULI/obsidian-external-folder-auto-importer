@@ -47,8 +47,10 @@ var DEFAULT_SETTINGS = {
   conflictPolicy: "skip",
   showNotice: true,
   debugLog: false,
+  ribbonMode: "spread",
   importedFiles: {}
 };
+var EAR_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="svg-icon"><path d="M8.2 4.2 C5.2 6.2 4.6 10 6.2 14 C8 18.4 10.8 21.2 13.8 20.6 C16.4 20.1 17.2 17.4 15.6 15.4"/><path d="M10.8 8.2 C9.8 9.8 9.8 11.8 10.9 13.6"/></svg>';
 var ExternalFolderAutoImporterPlugin = class extends import_obsidian.Plugin {
   constructor() {
     super(...arguments);
@@ -59,35 +61,54 @@ var ExternalFolderAutoImporterPlugin = class extends import_obsidian.Plugin {
     this.suppressVaultOpens = false;
     this.initialScanDone = false;
     this.scanning = false;
+    // Session-only: pause directory scanning until Obsidian restarts. Never persisted.
+    this.scanPaused = false;
+    this.scanRibbonEl = null;
   }
   async onload() {
     await this.loadSettings();
+    this.suppressVaultOpens = true;
     void this.debug(
       `onload; external=${this.isExternalSource()}; desktop=${import_obsidian.Platform.isDesktop}; version=${this.manifest.version}`
     );
     this.addSettingTab(new ExternalFolderSettingTab(this.app, this));
     this.addCommand({
-      id: "scan-now",
-      name: "\u7ACB\u5373\u626B\u63CF\u5916\u90E8\u76EE\u5F55",
-      callback: async () => {
-        await this.scanExternal(true);
-        new import_obsidian.Notice("External Folder Auto-Importer\uFF1A\u626B\u63CF\u5B8C\u6210");
-      }
+      id: "toggle-scan-pause",
+      name: "\u6682\u505C/\u6062\u590D\u76EE\u5F55\u626B\u63CF\uFF08\u672C\u6B21\u8FD0\u884C\u6709\u6548\uFF09",
+      callback: () => this.commandToggleScanPause()
     });
     this.addCommand({
       id: "reset-import-state",
       name: "\u91CD\u7F6E\u5BFC\u5165\u8BB0\u5F55",
-      callback: async () => {
-        this.settings.importedFiles = {};
-        await this.saveSettings();
-        new import_obsidian.Notice("External Folder Auto-Importer\uFF1A\u5BFC\u5165\u8BB0\u5F55\u5DF2\u91CD\u7F6E");
-      }
+      callback: () => void this.commandResetImportState()
     });
     this.addCommand({
       id: "open-import-folder",
       name: "\u6253\u5F00\u5BFC\u5165\u76EE\u5F55",
       callback: () => void this.openImportFolder()
     });
+    if (this.settings.ribbonMode === "spread") {
+      this.addRibbonIcon("folder-open", "\u6253\u5F00\u5BFC\u5165\u76EE\u5F55", () => void this.openImportFolder());
+      this.addRibbonIcon(
+        "circle-power",
+        "\u5207\u6362\u542F\u52A8\u65F6\u81EA\u52A8\u6253\u5F00\uFF08\u70B9\u51FB\u5F00/\u5173\uFF09",
+        () => this.commandToggleOpenOnStartup()
+      );
+      this.scanRibbonEl = this.addRibbonIcon(
+        "circle-pause",
+        "\u6682\u505C\u626B\u63CF\u76EE\u5F55\uFF08\u672C\u6B21\u8FD0\u884C\u6709\u6548\uFF09",
+        () => this.commandToggleScanPause()
+      );
+      this.addRibbonIcon("rotate-ccw", "\u91CD\u7F6E\u5BFC\u5165\u8BB0\u5F55", () => void this.commandResetImportState());
+    } else if (this.settings.ribbonMode === "menu") {
+      const menuBtn = this.addRibbonIcon(
+        "ear-off",
+        "External Folder Auto-Importer \u5FEB\u6377\u64CD\u4F5C",
+        (evt) => this.showRibbonMenu(evt)
+      );
+      menuBtn.empty();
+      menuBtn.insertAdjacentHTML("beforeend", EAR_SVG);
+    }
     this.registerEvent(
       this.app.vault.on("create", (file) => {
         this.onFileCreated(file);
@@ -97,7 +118,7 @@ var ExternalFolderAutoImporterPlugin = class extends import_obsidian.Plugin {
       this.registerInterval(
         window.setInterval(
           () => {
-            if (this.initialScanDone) void this.scanExternal(true);
+            if (this.initialScanDone && !this.scanPaused) void this.scanExternal(true);
           },
           Math.max(1e3, this.settings.pollIntervalMs)
         )
@@ -107,23 +128,22 @@ var ExternalFolderAutoImporterPlugin = class extends import_obsidian.Plugin {
     }
     this.app.workspace.onLayoutReady(async () => {
       void this.debug("layout ready");
+      let startupNew = [];
       if (this.isExternalSource() && import_obsidian.Platform.isDesktop) {
-        this.suppressVaultOpens = true;
         try {
-          await this.scanExternal(false);
-          void this.debug("initial scan finished");
+          startupNew = await this.scanExternal(false);
+          void this.debug(`initial scan finished; new=${startupNew.length}`);
         } catch (error) {
           this.reportError("\u9996\u6B21\u626B\u63CF\u5931\u8D25", error);
         }
         this.initialScanDone = true;
-        window.setTimeout(() => {
-          this.suppressVaultOpens = false;
-        }, 3e3);
       }
-      if (this.settings.openOnStartup && this.isConfigured()) {
+      window.setTimeout(() => {
+        this.suppressVaultOpens = false;
+      }, 3e3);
+      if (this.settings.openOnStartup && startupNew.length > 0) {
         try {
-          await this.openLatest(Math.max(1, this.settings.startupCount));
-          void this.debug("openLatest finished");
+          await this.openStartupImports(startupNew);
         } catch (error) {
           this.reportError("\u542F\u52A8\u65F6\u6253\u5F00\u6587\u4EF6\u5931\u8D25", error);
         }
@@ -141,6 +161,10 @@ var ExternalFolderAutoImporterPlugin = class extends import_obsidian.Plugin {
     const saved = await this.loadData();
     this.settings = { ...DEFAULT_SETTINGS, ...saved ?? {} };
     if (!this.settings.importedFiles) this.settings.importedFiles = {};
+    const legacy = saved;
+    if (legacy && typeof legacy.showRibbonIcons === "boolean" && legacy.ribbonMode === void 0) {
+      this.settings.ribbonMode = legacy.showRibbonIcons ? "spread" : "hidden";
+    }
   }
   async saveSettings() {
     await this.saveData(this.settings);
@@ -281,16 +305,16 @@ var ExternalFolderAutoImporterPlugin = class extends import_obsidian.Plugin {
     return result;
   }
   async scanExternal(openNew) {
-    if (!import_obsidian.Platform.isDesktop) return;
+    if (!import_obsidian.Platform.isDesktop) return [];
     const source = this.settings.watchedFolder.trim();
-    if (!this.isExternalSource() || !source) return;
+    if (!this.isExternalSource() || !source) return [];
     if (this.scanning) {
       void this.debug("scan skipped: already running");
-      return;
+      return [];
     }
     this.scanning = true;
     try {
-      await this.runScan(openNew, source);
+      return await this.runScan(openNew, source);
     } finally {
       this.scanning = false;
     }
@@ -300,7 +324,7 @@ var ExternalFolderAutoImporterPlugin = class extends import_obsidian.Plugin {
     const walked = await this.walkExternal(source, this.settings.recursive, "");
     if (walked === null) {
       void this.debug(`scan aborted: source not readable: ${source}`);
-      return;
+      return [];
     }
     const entries = walked;
     void this.debug(`walk ok; entries=${entries.length}`);
@@ -379,27 +403,27 @@ var ExternalFolderAutoImporterPlugin = class extends import_obsidian.Plugin {
       this.settings.importedFiles = imported;
       await this.saveSettings();
     }
-    if (!openNew || newPaths.length === 0 || !this.settings.openOnCreate) return;
+    if (!openNew || newPaths.length === 0 || !this.settings.openOnCreate) return newPaths;
     const files = newPaths.map((path) => this.app.vault.getAbstractFileByPath(path)).filter((f) => f instanceof import_obsidian.TFile).sort((a, b) => b.stat.mtime - a.stat.mtime);
     if (this.settings.openAllOnCreate) {
       for (const file of files) {
         await this.openFile(file, true);
       }
-      return;
+      return newPaths;
     }
     await this.openFile(files[0]);
+    return newPaths;
   }
-  async openLatest(count) {
-    const files = this.app.vault.getFiles().filter((f) => f instanceof import_obsidian.TFile && this.isWatched(f)).sort((a, b) => b.stat.mtime - a.stat.mtime).slice(0, Math.max(1, count));
-    if (files.length === 0) {
-      if (this.settings.showNotice) {
-        new import_obsidian.Notice("External Folder Auto-Importer\uFF1A\u5BFC\u5165\u76EE\u5F55\u5185\u6CA1\u6709\u627E\u5230\u6587\u4EF6\u3002");
-      }
-      return;
+  // Open exactly the files that were newly imported during the startup scan:
+  // N new files -> N tabs, zero new files -> nothing opened.
+  async openStartupImports(newPaths) {
+    const files = newPaths.map((path) => this.app.vault.getAbstractFileByPath(path)).filter((f) => f instanceof import_obsidian.TFile).sort((a, b) => b.stat.mtime - a.stat.mtime);
+    if (files.length === 0) return;
+    const targets = this.settings.openAllOnCreate ? files : files.slice(0, Math.max(1, this.settings.startupCount));
+    for (let i = 0; i < targets.length; i += 1) {
+      await this.openFile(targets[i], i > 0 || this.settings.openInNewTab);
     }
-    for (let i = 0; i < files.length; i += 1) {
-      await this.openFile(files[i], i > 0 || this.settings.openInNewTab);
-    }
+    void this.debug(`startup opened ${targets.length} file(s)`);
   }
   async openFile(file, forceNewTab = false) {
     const now = Date.now();
@@ -427,6 +451,49 @@ var ExternalFolderAutoImporterPlugin = class extends import_obsidian.Plugin {
     if (this.settings.showNotice) {
       new import_obsidian.Notice(`\u5DF2\u6253\u5F00\uFF1A${file.basename}`);
     }
+  }
+  commandToggleScanPause() {
+    this.scanPaused = !this.scanPaused;
+    new import_obsidian.Notice(
+      this.scanPaused ? "External Folder Auto-Importer\uFF1A\u5DF2\u6682\u505C\u626B\u63CF\u76EE\u5F55\uFF08\u672C\u6B21\u8FD0\u884C\u6709\u6548\uFF0C\u91CD\u542F\u540E\u81EA\u52A8\u6062\u590D\uFF09" : "External Folder Auto-Importer\uFF1A\u5DF2\u6062\u590D\u626B\u63CF\u76EE\u5F55"
+    );
+    void this.debug(`scan paused=${this.scanPaused}`);
+    if (this.scanRibbonEl) {
+      const title = this.scanPaused ? "\u6062\u590D\u626B\u63CF\u76EE\u5F55" : "\u6682\u505C\u626B\u63CF\u76EE\u5F55\uFF08\u672C\u6B21\u8FD0\u884C\u6709\u6548\uFF09";
+      this.scanRibbonEl.title = title;
+      this.scanRibbonEl.setAttribute("aria-label", title);
+    }
+  }
+  async commandResetImportState() {
+    this.settings.importedFiles = {};
+    await this.saveSettings();
+    new import_obsidian.Notice("External Folder Auto-Importer\uFF1A\u5BFC\u5165\u8BB0\u5F55\u5DF2\u91CD\u7F6E");
+  }
+  commandToggleOpenOnStartup() {
+    this.settings.openOnStartup = !this.settings.openOnStartup;
+    void this.saveSettings().then(() => {
+      new import_obsidian.Notice(
+        this.settings.openOnStartup ? "External Folder Auto-Importer\uFF1A\u5DF2\u6062\u590D\u542F\u52A8\u65F6\u81EA\u52A8\u6253\u5F00" : "External Folder Auto-Importer\uFF1A\u5DF2\u505C\u6B62\u542F\u52A8\u65F6\u81EA\u52A8\u6253\u5F00"
+      );
+    });
+  }
+  showRibbonMenu(evt) {
+    const menu = new import_obsidian.Menu().setNoIcon();
+    menu.addItem(
+      (item) => item.setTitle("\u6253\u5F00\u5BFC\u5165\u76EE\u5F55").onClick(() => void this.openImportFolder())
+    );
+    menu.addItem(
+      (item) => item.setTitle(
+        this.settings.openOnStartup ? "\u505C\u6B62\u542F\u52A8\u65F6\u81EA\u52A8\u6253\u5F00" : "\u6062\u590D\u542F\u52A8\u65F6\u81EA\u52A8\u6253\u5F00"
+      ).onClick(() => this.commandToggleOpenOnStartup())
+    );
+    menu.addItem(
+      (item) => item.setTitle(this.scanPaused ? "\u6062\u590D\u626B\u63CF\u76EE\u5F55" : "\u672C\u6B21\u6682\u505C\u626B\u63CF\u76EE\u5F55").onClick(() => this.commandToggleScanPause())
+    );
+    menu.addItem(
+      (item) => item.setTitle("\u91CD\u7F6E\u5BFC\u5165\u8BB0\u5F55").onClick(() => void this.commandResetImportState())
+    );
+    menu.showAtMouseEvent(evt);
   }
   async openImportFolder() {
     const folder = this.getImportFolder();
@@ -591,14 +658,14 @@ var ExternalFolderSettingTab = class extends import_obsidian.PluginSettingTab {
         });
       })
     );
-    new import_obsidian.Setting(containerEl).setName("\u542F\u52A8\u65F6\u6253\u5F00\u6700\u65B0\u6587\u4EF6").setDesc("Obsidian \u5E03\u5C40\u5C31\u7EEA\u540E\u6253\u5F00\u5BFC\u5165\u76EE\u5F55\u5185\u6700\u8FD1\u7684\u6587\u4EF6\u3002").addToggle(
+    new import_obsidian.Setting(containerEl).setName("\u542F\u52A8\u65F6\u6253\u5F00\u65B0\u5BFC\u5165\u7684\u6587\u4EF6").setDesc("\u5E03\u5C40\u5C31\u7EEA\u540E\u626B\u63CF\u5916\u90E8\u76EE\u5F55\uFF0C\u6253\u5F00\u672C\u6B21\u65B0\u5BFC\u5165\u7684\u6587\u4EF6\uFF08\u65B0\u589E\u51E0\u4E2A\u6253\u5F00\u51E0\u4E2A\uFF09\uFF1B\u6CA1\u6709\u65B0\u6587\u4EF6\u5219\u4E0D\u6253\u5F00\u3002").addToggle(
       (toggle) => toggle.setValue(this.plugin.settings.openOnStartup).onChange((value) => {
         this.applyChange(() => {
           this.plugin.settings.openOnStartup = value;
         });
       })
     );
-    new import_obsidian.Setting(containerEl).setName("\u542F\u52A8\u65F6\u6253\u5F00\u6570\u91CF").setDesc("\u5927\u4E8E 1 \u65F6\uFF0C\u9664\u7B2C\u4E00\u4E2A\u5916\u5176\u4F59\u4F1A\u5728\u65B0\u6807\u7B7E\u9875\u6253\u5F00\u3002").addText(
+    new import_obsidian.Setting(containerEl).setName("\u542F\u52A8\u65F6\u6253\u5F00\u6570\u91CF").setDesc("\u4EC5\u5F53\u300C\u6279\u91CF\u5BFC\u5165\u65F6\u6253\u5F00\u5168\u90E8\u300D\u5173\u95ED\u65F6\u751F\u6548\uFF1A\u542F\u52A8\u65F6\u6253\u5F00\u672C\u6B21\u65B0\u5BFC\u5165\u6587\u4EF6\u4E2D\u6700\u65B0\u7684\u524D N \u4E2A\u3002").addText(
       (text) => text.setPlaceholder("1").setValue(String(this.plugin.settings.startupCount)).onChange((value) => {
         const parsed = Number.parseInt(value, 10);
         this.applyChange(() => {
@@ -639,6 +706,13 @@ var ExternalFolderSettingTab = class extends import_obsidian.PluginSettingTab {
       (toggle) => toggle.setValue(this.plugin.settings.showNotice).onChange((value) => {
         this.applyChange(() => {
           this.plugin.settings.showNotice = value;
+        });
+      })
+    );
+    new import_obsidian.Setting(containerEl).setName("\u4FA7\u8FB9\u680F\u5FEB\u6377\u65B9\u5F0F").setDesc("\u4E0D\u663E\u793A\u3001\u56DB\u4E2A\u56FE\u6807\u5168\u90E8\u94FA\u5F00\u5728\u4FA7\u8FB9\u680F\uFF0C\u6216\u6536\u8FDB\u4E00\u4E2A\u4E8C\u7EA7\u83DC\u5355\uFF1B\u4FEE\u6539\u540E\u9700\u91CD\u8F7D\u63D2\u4EF6\u751F\u6548\u3002").addDropdown(
+      (dropdown) => dropdown.addOption("hidden", "\u4E0D\u663E\u793A").addOption("spread", "\u5168\u90E8\u94FA\u5F00").addOption("menu", "\u6536\u8FDB\u4E8C\u7EA7\u83DC\u5355").setValue(this.plugin.settings.ribbonMode).onChange((value) => {
+        this.applyChange(() => {
+          this.plugin.settings.ribbonMode = value;
         });
       })
     );

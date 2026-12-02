@@ -4,6 +4,7 @@ import {
   FileSystemAdapter,
   FuzzySuggestModal,
   MarkdownView,
+  Menu,
   Notice,
   Platform,
   Plugin,
@@ -16,6 +17,7 @@ import {
 } from "obsidian";
 
 type ConflictPolicy = "skip" | "overwrite" | "rename";
+type RibbonMode = "hidden" | "spread" | "menu";
 
 interface ExternalFolderSettings {
   watchedFolder: string;
@@ -35,6 +37,7 @@ interface ExternalFolderSettings {
   conflictPolicy: ConflictPolicy;
   showNotice: boolean;
   debugLog: boolean;
+  ribbonMode: RibbonMode;
   importedFiles: Record<string, number>;
 }
 
@@ -56,6 +59,7 @@ const DEFAULT_SETTINGS: ExternalFolderSettings = {
   conflictPolicy: "skip",
   showNotice: true,
   debugLog: false,
+  ribbonMode: "spread",
   importedFiles: {},
 };
 
@@ -79,6 +83,15 @@ interface ElectronBridge {
   remote: ElectronRemoteBridge;
 }
 
+// Obsidian 1.15's icon table has "ear-off" but no plain "ear".
+// Original hand-drawn ear icon (final choice, no slash, no dependency on Obsidian's icon set).
+const EAR_SVG =
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
+  'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="svg-icon">' +
+  '<path d="M8.2 4.2 C5.2 6.2 4.6 10 6.2 14 C8 18.4 10.8 21.2 13.8 20.6 C16.4 20.1 17.2 17.4 15.6 15.4"/>' +
+  '<path d="M10.8 8.2 C9.8 9.8 9.8 11.8 10.9 13.6"/>' +
+  "</svg>";
+
 export default class ExternalFolderAutoImporterPlugin extends Plugin {
   settings: ExternalFolderSettings = { ...DEFAULT_SETTINGS };
 
@@ -88,9 +101,16 @@ export default class ExternalFolderAutoImporterPlugin extends Plugin {
   private suppressVaultOpens = false;
   private initialScanDone = false;
   private scanning = false;
+  // Session-only: pause directory scanning until Obsidian restarts. Never persisted.
+  private scanPaused = false;
+  private scanRibbonEl: HTMLElement | null = null;
 
   async onload(): Promise<void> {
     await this.loadSettings();
+    // Suppress vault-create opens from the very start: Obsidian can replay
+    // file-create bursts (vault reconciliation) right after the plugin loads,
+    // before layout-ready.
+    this.suppressVaultOpens = true;
     void this.debug(
       `onload; external=${this.isExternalSource()}; desktop=${Platform.isDesktop}; version=${this.manifest.version}`,
     );
@@ -98,22 +118,15 @@ export default class ExternalFolderAutoImporterPlugin extends Plugin {
     this.addSettingTab(new ExternalFolderSettingTab(this.app, this));
 
     this.addCommand({
-      id: "scan-now",
-      name: "立即扫描外部目录",
-      callback: async () => {
-        await this.scanExternal(true);
-        new Notice("External Folder Auto-Importer：扫描完成");
-      },
+      id: "toggle-scan-pause",
+      name: "暂停/恢复目录扫描（本次运行有效）",
+      callback: () => this.commandToggleScanPause(),
     });
 
     this.addCommand({
       id: "reset-import-state",
       name: "重置导入记录",
-      callback: async () => {
-        this.settings.importedFiles = {};
-        await this.saveSettings();
-        new Notice("External Folder Auto-Importer：导入记录已重置");
-      },
+      callback: () => void this.commandResetImportState(),
     });
 
     this.addCommand({
@@ -121,6 +134,28 @@ export default class ExternalFolderAutoImporterPlugin extends Plugin {
       name: "打开导入目录",
       callback: () => void this.openImportFolder(),
     });
+
+    if (this.settings.ribbonMode === "spread") {
+      this.addRibbonIcon("folder-open", "打开导入目录", () => void this.openImportFolder());
+      this.addRibbonIcon("circle-power", "切换启动时自动打开（点击开/关）", () =>
+        this.commandToggleOpenOnStartup(),
+      );
+      this.scanRibbonEl = this.addRibbonIcon(
+        "circle-pause",
+        "暂停扫描目录（本次运行有效）",
+        () => this.commandToggleScanPause(),
+      );
+      this.addRibbonIcon("rotate-ccw", "重置导入记录", () => void this.commandResetImportState());
+    } else if (this.settings.ribbonMode === "menu") {
+      const menuBtn = this.addRibbonIcon(
+        "ear-off",
+        "External Folder Auto-Importer 快捷操作",
+        (evt: MouseEvent) => this.showRibbonMenu(evt),
+      );
+      // Replace the placeholder with a clean (slash-free) ear.
+      menuBtn.empty();
+      menuBtn.insertAdjacentHTML("beforeend", EAR_SVG);
+    }
 
     this.registerEvent(
       this.app.vault.on("create", (file: TAbstractFile) => {
@@ -132,7 +167,7 @@ export default class ExternalFolderAutoImporterPlugin extends Plugin {
       this.registerInterval(
         window.setInterval(
           () => {
-            if (this.initialScanDone) void this.scanExternal(true);
+            if (this.initialScanDone && !this.scanPaused) void this.scanExternal(true);
           },
           Math.max(1000, this.settings.pollIntervalMs),
         ),
@@ -143,23 +178,22 @@ export default class ExternalFolderAutoImporterPlugin extends Plugin {
 
     this.app.workspace.onLayoutReady(async () => {
       void this.debug("layout ready");
+      let startupNew: string[] = [];
       if (this.isExternalSource() && Platform.isDesktop) {
-        this.suppressVaultOpens = true;
         try {
-          await this.scanExternal(false);
-          void this.debug("initial scan finished");
+          startupNew = await this.scanExternal(false);
+          void this.debug(`initial scan finished; new=${startupNew.length}`);
         } catch (error) {
           this.reportError("首次扫描失败", error);
         }
         this.initialScanDone = true;
-        window.setTimeout(() => {
-          this.suppressVaultOpens = false;
-        }, 3000);
       }
-      if (this.settings.openOnStartup && this.isConfigured()) {
+      window.setTimeout(() => {
+        this.suppressVaultOpens = false;
+      }, 3000);
+      if (this.settings.openOnStartup && startupNew.length > 0) {
         try {
-          await this.openLatest(Math.max(1, this.settings.startupCount));
-          void this.debug("openLatest finished");
+          await this.openStartupImports(startupNew);
         } catch (error) {
           this.reportError("启动时打开文件失败", error);
         }
@@ -179,6 +213,11 @@ export default class ExternalFolderAutoImporterPlugin extends Plugin {
     const saved = (await this.loadData()) as Partial<ExternalFolderSettings> | null;
     this.settings = { ...DEFAULT_SETTINGS, ...(saved ?? {}) };
     if (!this.settings.importedFiles) this.settings.importedFiles = {};
+    // Migrate the old boolean showRibbonIcons flag (pre-2.0.9) to ribbonMode.
+    const legacy = saved as { showRibbonIcons?: boolean; ribbonMode?: RibbonMode } | null;
+    if (legacy && typeof legacy.showRibbonIcons === "boolean" && legacy.ribbonMode === undefined) {
+      this.settings.ribbonMode = legacy.showRibbonIcons ? "spread" : "hidden";
+    }
   }
 
   async saveSettings(): Promise<void> {
@@ -368,30 +407,30 @@ export default class ExternalFolderAutoImporterPlugin extends Plugin {
     return result;
   }
 
-  private async scanExternal(openNew: boolean): Promise<void> {
-    if (!Platform.isDesktop) return;
+  private async scanExternal(openNew: boolean): Promise<string[]> {
+    if (!Platform.isDesktop) return [];
 
     const source = this.settings.watchedFolder.trim();
-    if (!this.isExternalSource() || !source) return;
+    if (!this.isExternalSource() || !source) return [];
     if (this.scanning) {
       void this.debug("scan skipped: already running");
-      return;
+      return [];
     }
     this.scanning = true;
     try {
-      await this.runScan(openNew, source);
+      return await this.runScan(openNew, source);
     } finally {
       this.scanning = false;
     }
   }
 
-  private async runScan(openNew: boolean, source: string): Promise<void> {
+  private async runScan(openNew: boolean, source: string): Promise<string[]> {
     void this.debug(`scanExternal start; openNew=${openNew}; source=${source}`);
 
     const walked = await this.walkExternal(source, this.settings.recursive, "");
     if (walked === null) {
       void this.debug(`scan aborted: source not readable: ${source}`);
-      return;
+      return [];
     }
     const entries = walked;
     void this.debug(`walk ok; entries=${entries.length}`);
@@ -489,7 +528,7 @@ export default class ExternalFolderAutoImporterPlugin extends Plugin {
       await this.saveSettings();
     }
 
-    if (!openNew || newPaths.length === 0 || !this.settings.openOnCreate) return;
+    if (!openNew || newPaths.length === 0 || !this.settings.openOnCreate) return newPaths;
 
     const files = newPaths
       .map((path) => this.app.vault.getAbstractFileByPath(path))
@@ -500,29 +539,30 @@ export default class ExternalFolderAutoImporterPlugin extends Plugin {
       for (const file of files) {
         await this.openFile(file, true);
       }
-      return;
+      return newPaths;
     }
 
     await this.openFile(files[0]);
+    return newPaths;
   }
 
-  private async openLatest(count: number): Promise<void> {
-    const files = this.app.vault
-      .getFiles()
-      .filter((f): f is TFile => f instanceof TFile && this.isWatched(f))
-      .sort((a, b) => b.stat.mtime - a.stat.mtime)
-      .slice(0, Math.max(1, count));
+  // Open exactly the files that were newly imported during the startup scan:
+  // N new files -> N tabs, zero new files -> nothing opened.
+  private async openStartupImports(newPaths: string[]): Promise<void> {
+    const files = newPaths
+      .map((path) => this.app.vault.getAbstractFileByPath(path))
+      .filter((f): f is TFile => f instanceof TFile)
+      .sort((a, b) => b.stat.mtime - a.stat.mtime);
+    if (files.length === 0) return;
 
-    if (files.length === 0) {
-      if (this.settings.showNotice) {
-        new Notice("External Folder Auto-Importer：导入目录内没有找到文件。");
-      }
-      return;
-    }
+    const targets = this.settings.openAllOnCreate
+      ? files
+      : files.slice(0, Math.max(1, this.settings.startupCount));
 
-    for (let i = 0; i < files.length; i += 1) {
-      await this.openFile(files[i], i > 0 || this.settings.openInNewTab);
+    for (let i = 0; i < targets.length; i += 1) {
+      await this.openFile(targets[i], i > 0 || this.settings.openInNewTab);
     }
+    void this.debug(`startup opened ${targets.length} file(s)`);
   }
 
   private async openFile(file: TFile, forceNewTab = false): Promise<void> {
@@ -557,6 +597,61 @@ export default class ExternalFolderAutoImporterPlugin extends Plugin {
     if (this.settings.showNotice) {
       new Notice(`已打开：${file.basename}`);
     }
+  }
+
+  private commandToggleScanPause(): void {
+    this.scanPaused = !this.scanPaused;
+    new Notice(
+      this.scanPaused
+        ? "External Folder Auto-Importer：已暂停扫描目录（本次运行有效，重启后自动恢复）"
+        : "External Folder Auto-Importer：已恢复扫描目录",
+    );
+    void this.debug(`scan paused=${this.scanPaused}`);
+    if (this.scanRibbonEl) {
+      const title = this.scanPaused ? "恢复扫描目录" : "暂停扫描目录（本次运行有效）";
+      this.scanRibbonEl.title = title;
+      this.scanRibbonEl.setAttribute("aria-label", title);
+    }
+  }
+
+  private async commandResetImportState(): Promise<void> {
+    this.settings.importedFiles = {};
+    await this.saveSettings();
+    new Notice("External Folder Auto-Importer：导入记录已重置");
+  }
+
+  private commandToggleOpenOnStartup(): void {
+    this.settings.openOnStartup = !this.settings.openOnStartup;
+    void this.saveSettings().then(() => {
+      new Notice(
+        this.settings.openOnStartup
+          ? "External Folder Auto-Importer：已恢复启动时自动打开"
+          : "External Folder Auto-Importer：已停止启动时自动打开",
+      );
+    });
+  }
+
+  private showRibbonMenu(evt: MouseEvent): void {
+    const menu = new Menu().setNoIcon();
+    menu.addItem((item) =>
+      item.setTitle("打开导入目录").onClick(() => void this.openImportFolder()),
+    );
+    menu.addItem((item) =>
+      item
+        .setTitle(
+          this.settings.openOnStartup ? "停止启动时自动打开" : "恢复启动时自动打开",
+        )
+        .onClick(() => this.commandToggleOpenOnStartup()),
+    );
+    menu.addItem((item) =>
+      item
+        .setTitle(this.scanPaused ? "恢复扫描目录" : "本次暂停扫描目录")
+        .onClick(() => this.commandToggleScanPause()),
+    );
+    menu.addItem((item) =>
+      item.setTitle("重置导入记录").onClick(() => void this.commandResetImportState()),
+    );
+    menu.showAtMouseEvent(evt);
   }
 
   private async openImportFolder(): Promise<void> {
@@ -808,8 +903,8 @@ class ExternalFolderSettingTab extends PluginSettingTab {
       );
 
     new Setting(containerEl)
-      .setName("启动时打开最新文件")
-      .setDesc("Obsidian 布局就绪后打开导入目录内最近的文件。")
+      .setName("启动时打开新导入的文件")
+      .setDesc("布局就绪后扫描外部目录，打开本次新导入的文件（新增几个打开几个）；没有新文件则不打开。")
       .addToggle((toggle) =>
         toggle
           .setValue(this.plugin.settings.openOnStartup)
@@ -822,7 +917,7 @@ class ExternalFolderSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName("启动时打开数量")
-      .setDesc("大于 1 时，除第一个外其余会在新标签页打开。")
+      .setDesc("仅当「批量导入时打开全部」关闭时生效：启动时打开本次新导入文件中最新的前 N 个。")
       .addText((text) =>
         text
           .setPlaceholder("1")
@@ -901,6 +996,22 @@ class ExternalFolderSettingTab extends PluginSettingTab {
               this.plugin.settings.showNotice = value;
             });
             }),
+      );
+
+    new Setting(containerEl)
+      .setName("侧边栏快捷方式")
+      .setDesc("不显示、四个图标全部铺开在侧边栏，或收进一个二级菜单；修改后需重载插件生效。")
+      .addDropdown((dropdown) =>
+        dropdown
+          .addOption("hidden", "不显示")
+          .addOption("spread", "全部铺开")
+          .addOption("menu", "收进二级菜单")
+          .setValue(this.plugin.settings.ribbonMode)
+          .onChange((value) => {
+            this.applyChange(() => {
+              this.plugin.settings.ribbonMode = value as RibbonMode;
+            });
+          }),
       );
 
     new Setting(containerEl)
