@@ -12,8 +12,10 @@ An Obsidian plugin that watches a vault folder **or an external desktop folder**
 - Conflict policy: skip, overwrite, or save as a numbered copy
 - File-stability check to avoid importing partially written files
 - Open in a new tab, reading view, or source mode
-- Startup option to open the latest imported file(s)
-- Commands: scan now, reset import state, open import folder
+- Startup option: open exactly the files newly imported at startup (N new files → N tabs, nothing new → nothing opened)
+- Sidebar shortcuts, three modes: spread (four icons), collapsed into one menu (custom ear icon), or hidden
+- Session pause: pause directory scanning until Obsidian restarts (resumes automatically on next launch)
+- Commands: pause/resume scanning, reset import state, open import folder
 - Optional debug log, no telemetry, no network access
 
 ## Installation
@@ -32,7 +34,7 @@ An Obsidian plugin that watches a vault folder **or an external desktop folder**
    - A vault path such as `Inbox`, or
    - An absolute desktop path such as `/Users/you/automaton/briefings`
 3. Set **导入到 vault 的目录 / Import folder**.
-4. Click **立即扫描外部目录 / Scan now** or wait for the next poll.
+4. Wait for the next poll (default every 5 s); a scan also runs once at startup.
 
 ## Settings
 
@@ -46,8 +48,9 @@ An Obsidian plugin that watches a vault folder **or an external desktop folder**
 | Conflict policy | skip | Skip / overwrite / numbered copy |
 | Open on create | on | Open imported files automatically |
 | Open all on batch | off | Open every file or only the newest |
-| Open on startup | on | Open the latest imported file at startup |
-| Startup count | 1 | Number of latest files to open |
+| Open on startup | on | Open the files newly imported by the startup scan (N new → N tabs; none → none) |
+| Startup count | 1 | When "open all on batch" is off: open the newest N of the new files |
+| Sidebar shortcuts | spread | Ribbon: spread (four icons) / menu (one ear icon) / hidden |
 | Poll interval | 5000 ms | External folder polling interval |
 | Import history on first run | off | Avoid importing all existing files on first run |
 | New tab | on | Open in a new tab |
@@ -57,7 +60,7 @@ An Obsidian plugin that watches a vault folder **or an external desktop folder**
 
 ## Commands
 
-- **Scan now** — immediately scan the external folder
+- **Pause/resume scanning (this session)** — stop directory scanning until Obsidian restarts; restarting Obsidian always resumes scanning
 - **Reset import state** — forget all imported-file records
 - **Open import folder** — reveal the vault import folder
 
