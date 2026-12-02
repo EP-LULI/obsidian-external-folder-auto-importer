@@ -1,6 +1,6 @@
 # External Folder Auto-Importer
 
-An Obsidian plugin that watches a vault folder **or an external desktop folder**, imports new files into your vault, and opens them automatically.
+An Obsidian plugin that watches vault folders **and/or external desktop folders** (multiple entries supported), imports new files into your vault, and opens them automatically.
 
 一个 Obsidian 插件：监听 **vault 内目录** 或 **桌面端外部目录**，把新文件自动导入 vault 并打开。
 

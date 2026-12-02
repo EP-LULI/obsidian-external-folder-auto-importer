@@ -3,7 +3,7 @@
   "name": "External Folder Auto-Importer",
   "version": "2.1.0",
   "minAppVersion": "1.4.0",
-  "description": "Watch a vault or external folder, import new files into the vault, and open them automatically.",
+  "description": "Watch vault or external folders, import new files into the vault, and open them automatically.",
   "author": "luli",
   "authorUrl": "",
   "isDesktopOnly": true
