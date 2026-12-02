@@ -73,6 +73,7 @@ export default class ExternalFolderAutoImporterPlugin extends Plugin {
   private lastOpened: { path: string; at: number } | null = null;
   private suppressVaultOpens = false;
   private initialScanDone = false;
+  private scanning = false;
 
   async onload(): Promise<void> {
     await this.loadSettings();
@@ -304,7 +305,11 @@ export default class ExternalFolderAutoImporterPlugin extends Plugin {
     return `${base} (${n})${ext}`;
   }
 
-  private async walkExternal(root: string, recursive: boolean, base: string): Promise<ExternalEntry[]> {
+  private async walkExternal(
+    root: string,
+    recursive: boolean,
+    base: string,
+  ): Promise<ExternalEntry[] | null> {
     const fs = await import("fs/promises");
     const result: ExternalEntry[] = [];
     const dir = base ? `${root}/${base}` : root;
@@ -313,7 +318,9 @@ export default class ExternalFolderAutoImporterPlugin extends Plugin {
     try {
       entries = await fs.readdir(dir, { withFileTypes: true });
     } catch {
-      return result;
+      // An unreadable root aborts the whole scan (e.g. drive unmounted);
+      // an unreadable subfolder is skipped without pruning its records.
+      return base ? [] : null;
     }
 
     for (const entry of entries) {
@@ -322,7 +329,7 @@ export default class ExternalFolderAutoImporterPlugin extends Plugin {
 
       if (entry.isDirectory()) {
         if (recursive) {
-          result.push(...(await this.walkExternal(root, recursive, rel)));
+          result.push(...((await this.walkExternal(root, recursive, rel)) ?? []));
         }
         continue;
       }
@@ -341,10 +348,28 @@ export default class ExternalFolderAutoImporterPlugin extends Plugin {
 
     const source = this.settings.watchedFolder.trim();
     if (!this.isExternalSource() || !source) return;
+    if (this.scanning) {
+      void this.debug("scan skipped: already running");
+      return;
+    }
+    this.scanning = true;
+    try {
+      await this.runScan(openNew, source);
+    } finally {
+      this.scanning = false;
+    }
+  }
+
+  private async runScan(openNew: boolean, source: string): Promise<void> {
     void this.debug(`scanExternal start; openNew=${openNew}; source=${source}`);
 
     const fs = await import("fs/promises");
-    const entries = await this.walkExternal(source, this.settings.recursive, "");
+    const walked = await this.walkExternal(source, this.settings.recursive, "");
+    if (walked === null) {
+      void this.debug(`scan aborted: source not readable: ${source}`);
+      return;
+    }
+    const entries = walked;
     void this.debug(`walk ok; entries=${entries.length}`);
 
     const imported = { ...(this.settings.importedFiles ?? {}) };
@@ -353,6 +378,17 @@ export default class ExternalFolderAutoImporterPlugin extends Plugin {
     let changed = false;
     const newPaths: string[] = [];
 
+    // Prune records of files that no longer exist in the external folder,
+    // so data.json does not grow without bound.
+    const present = new Set(entries.map((entry) => entry.rel));
+    for (const key of Object.keys(imported)) {
+      if (!present.has(key)) {
+        delete imported[key];
+        changed = true;
+      }
+    }
+
+    const candidates: { entry: ExternalEntry; signature: number; stable: boolean }[] = [];
     for (const entry of entries) {
       const rel = entry.rel;
       if (this.shouldIgnore(rel)) continue;
@@ -369,19 +405,33 @@ export default class ExternalFolderAutoImporterPlugin extends Plugin {
         continue;
       }
 
-      if (openNew) {
-        await new Promise((resolve) => window.setTimeout(resolve, 700));
-        try {
-          const again = await fs.stat(entry.abs);
-          if (again.size !== entry.size || Math.round(again.mtimeMs) !== signature) {
-            void this.debug(`unstable, skip: ${rel}`);
-            continue;
+      candidates.push({ entry, signature, stable: !openNew });
+    }
+
+    // Stability checks run concurrently instead of a serial 700 ms wait per file.
+    if (openNew && candidates.length > 0) {
+      await Promise.all(
+        candidates.map(async (candidate) => {
+          await new Promise((resolve) => window.setTimeout(resolve, 700));
+          try {
+            const again = await fs.stat(candidate.entry.abs);
+            candidate.stable =
+              again.size === candidate.entry.size &&
+              Math.round(again.mtimeMs) === candidate.signature;
+          } catch {
+            candidate.stable = false;
           }
-        } catch {
-          continue;
-        }
+        }),
+      );
+    }
+
+    for (const candidate of candidates) {
+      if (!candidate.stable) {
+        void this.debug(`unstable, skip: ${candidate.entry.rel}`);
+        continue;
       }
 
+      const rel = candidate.entry.rel;
       const folder = this.getImportFolder();
       const destRel = folder ? `${folder}/${rel}` : rel;
       const existing = this.app.vault.getAbstractFileByPath(destRel);
@@ -400,8 +450,8 @@ export default class ExternalFolderAutoImporterPlugin extends Plugin {
       try {
         await this.ensureVaultFolder(this.parentFolder(targetRel));
         const adapter = this.app.vault.adapter as FileSystemAdapter;
-        await fs.copyFile(entry.abs, adapter.getFullPath(targetRel));
-        imported[rel] = signature;
+        await fs.copyFile(candidate.entry.abs, adapter.getFullPath(targetRel));
+        imported[rel] = candidate.signature;
         changed = true;
         newPaths.push(targetRel);
         void this.debug(`imported: ${rel} -> ${targetRel}`);

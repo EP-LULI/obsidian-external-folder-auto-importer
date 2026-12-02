@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.0.2
+
+- Added a scan lock: overlapping external scans can no longer double-import files.
+- File-stability checks now run concurrently instead of a serial 700 ms wait per file.
+- Import records for external files that no longer exist are pruned on each scan, so `data.json` stays small.
+- The initial scan no longer waits on stability checks.
+- An unreadable external root (e.g. unmounted drive) aborts the scan instead of wiping import records.
+
+## 2.0.1
+
+- Set `isDesktopOnly` to `true` in `manifest.json` (the plugin uses Electron APIs).
+
 ## 2.0.0
 
 - Repositioned as **External Folder Auto-Importer**.

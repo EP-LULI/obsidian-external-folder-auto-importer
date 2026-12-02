@@ -67,6 +67,7 @@ var ExternalFolderAutoImporterPlugin = class extends import_obsidian.Plugin {
     this.lastOpened = null;
     this.suppressVaultOpens = false;
     this.initialScanDone = false;
+    this.scanning = false;
   }
   async onload() {
     await this.loadSettings();
@@ -263,14 +264,14 @@ var ExternalFolderAutoImporterPlugin = class extends import_obsidian.Plugin {
     try {
       entries = await fs.readdir(dir, { withFileTypes: true });
     } catch {
-      return result;
+      return base ? [] : null;
     }
     for (const entry of entries) {
       const abs = base ? `${root}/${base}/${entry.name}` : `${root}/${entry.name}`;
       const rel = base ? `${base}/${entry.name}` : entry.name;
       if (entry.isDirectory()) {
         if (recursive) {
-          result.push(...await this.walkExternal(root, recursive, rel));
+          result.push(...await this.walkExternal(root, recursive, rel) ?? []);
         }
         continue;
       }
@@ -285,15 +286,40 @@ var ExternalFolderAutoImporterPlugin = class extends import_obsidian.Plugin {
     if (!import_obsidian.Platform.isDesktop) return;
     const source = this.settings.watchedFolder.trim();
     if (!this.isExternalSource() || !source) return;
+    if (this.scanning) {
+      void this.debug("scan skipped: already running");
+      return;
+    }
+    this.scanning = true;
+    try {
+      await this.runScan(openNew, source);
+    } finally {
+      this.scanning = false;
+    }
+  }
+  async runScan(openNew, source) {
     void this.debug(`scanExternal start; openNew=${openNew}; source=${source}`);
     const fs = await import("fs/promises");
-    const entries = await this.walkExternal(source, this.settings.recursive, "");
+    const walked = await this.walkExternal(source, this.settings.recursive, "");
+    if (walked === null) {
+      void this.debug(`scan aborted: source not readable: ${source}`);
+      return;
+    }
+    const entries = walked;
     void this.debug(`walk ok; entries=${entries.length}`);
     const imported = { ...this.settings.importedFiles ?? {} };
     const exts = this.extensionList();
     const isFirstRun = Object.keys(this.settings.importedFiles ?? {}).length === 0;
     let changed = false;
     const newPaths = [];
+    const present = new Set(entries.map((entry) => entry.rel));
+    for (const key of Object.keys(imported)) {
+      if (!present.has(key)) {
+        delete imported[key];
+        changed = true;
+      }
+    }
+    const candidates = [];
     for (const entry of entries) {
       const rel = entry.rel;
       if (this.shouldIgnore(rel)) continue;
@@ -306,18 +332,27 @@ var ExternalFolderAutoImporterPlugin = class extends import_obsidian.Plugin {
         changed = true;
         continue;
       }
-      if (openNew) {
-        await new Promise((resolve) => window.setTimeout(resolve, 700));
-        try {
-          const again = await fs.stat(entry.abs);
-          if (again.size !== entry.size || Math.round(again.mtimeMs) !== signature) {
-            void this.debug(`unstable, skip: ${rel}`);
-            continue;
+      candidates.push({ entry, signature, stable: !openNew });
+    }
+    if (openNew && candidates.length > 0) {
+      await Promise.all(
+        candidates.map(async (candidate) => {
+          await new Promise((resolve) => window.setTimeout(resolve, 700));
+          try {
+            const again = await fs.stat(candidate.entry.abs);
+            candidate.stable = again.size === candidate.entry.size && Math.round(again.mtimeMs) === candidate.signature;
+          } catch {
+            candidate.stable = false;
           }
-        } catch {
-          continue;
-        }
+        })
+      );
+    }
+    for (const candidate of candidates) {
+      if (!candidate.stable) {
+        void this.debug(`unstable, skip: ${candidate.entry.rel}`);
+        continue;
       }
+      const rel = candidate.entry.rel;
       const folder = this.getImportFolder();
       const destRel = folder ? `${folder}/${rel}` : rel;
       const existing = this.app.vault.getAbstractFileByPath(destRel);
@@ -334,8 +369,8 @@ var ExternalFolderAutoImporterPlugin = class extends import_obsidian.Plugin {
       try {
         await this.ensureVaultFolder(this.parentFolder(targetRel));
         const adapter = this.app.vault.adapter;
-        await fs.copyFile(entry.abs, adapter.getFullPath(targetRel));
-        imported[rel] = signature;
+        await fs.copyFile(candidate.entry.abs, adapter.getFullPath(targetRel));
+        imported[rel] = candidate.signature;
         changed = true;
         newPaths.push(targetRel);
         void this.debug(`imported: ${rel} -> ${targetRel}`);
