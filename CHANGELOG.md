@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.0.3
+
+- Replaced `vault.getAllFolders()` with a `getAllLoadedFiles()`-based filter so the plugin works on Obsidian versions as old as the declared `minAppVersion`.
+- Settings tab now uses `Setting.setHeading()` instead of a manually created heading element.
+
 ## 2.0.2
 
 - Added a scan lock: overlapping external scans can no longer double-import files.

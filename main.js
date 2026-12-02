@@ -475,7 +475,7 @@ var FolderSuggestModal = class extends import_obsidian.FuzzySuggestModal {
     this.onChoose = onChoose;
   }
   getItems() {
-    return this.app.vault.getAllFolders();
+    return this.app.vault.getAllLoadedFiles().filter((f) => f instanceof import_obsidian.TFolder);
   }
   getItemText(item) {
     return item.path;
@@ -492,10 +492,9 @@ var ExternalFolderSettingTab = class extends import_obsidian.PluginSettingTab {
   display() {
     const { containerEl } = this;
     containerEl.empty();
-    containerEl.createEl("h2", { text: "External Folder Auto-Importer" });
-    containerEl.createEl("p", {
-      text: "\u76D1\u542C vault \u5185\u6216\u5916\u90E8\u76EE\u5F55\u4E2D\u7684\u65B0\u6587\u4EF6\uFF0C\u81EA\u52A8\u5BFC\u5165\u5230 vault \u5E76\u6253\u5F00\u3002\u5916\u90E8\u76EE\u5F55\u6A21\u5F0F\u4EC5\u684C\u9762\u7AEF\u53EF\u7528\u3002"
-    });
+    new import_obsidian.Setting(containerEl).setName("External Folder Auto-Importer").setDesc(
+      "\u76D1\u542C vault \u5185\u6216\u5916\u90E8\u76EE\u5F55\u4E2D\u7684\u65B0\u6587\u4EF6\uFF0C\u81EA\u52A8\u5BFC\u5165\u5230 vault \u5E76\u6253\u5F00\u3002\u5916\u90E8\u76EE\u5F55\u6A21\u5F0F\u4EC5\u684C\u9762\u7AEF\u53EF\u7528\u3002"
+    ).setHeading();
     new import_obsidian.Setting(containerEl).setName("\u76D1\u542C\u6587\u4EF6\u5939").setDesc("\u53EF\u586B vault \u5185\u76F8\u5BF9\u8DEF\u5F84\uFF0C\u4E5F\u53EF\u586B\u5916\u90E8\u7EDD\u5BF9\u8DEF\u5F84\u3002").addText(
       (text) => text.setPlaceholder("Inbox \u6216 /\u7EDD\u5BF9\u8DEF\u5F84/briefings").setValue(this.plugin.settings.watchedFolder).onChange(async (value) => {
         this.plugin.settings.watchedFolder = value;

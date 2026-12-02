@@ -588,7 +588,7 @@ class FolderSuggestModal extends FuzzySuggestModal<TFolder> {
   }
 
   getItems(): TFolder[] {
-    return this.app.vault.getAllFolders();
+    return this.app.vault.getAllLoadedFiles().filter((f): f is TFolder => f instanceof TFolder);
   }
 
   getItemText(item: TFolder): string {
@@ -611,10 +611,12 @@ class ExternalFolderSettingTab extends PluginSettingTab {
   display(): void {
     const { containerEl } = this;
     containerEl.empty();
-    containerEl.createEl("h2", { text: "External Folder Auto-Importer" });
-    containerEl.createEl("p", {
-      text: "监听 vault 内或外部目录中的新文件，自动导入到 vault 并打开。外部目录模式仅桌面端可用。",
-    });
+    new Setting(containerEl)
+      .setName("External Folder Auto-Importer")
+      .setDesc(
+        "监听 vault 内或外部目录中的新文件，自动导入到 vault 并打开。外部目录模式仅桌面端可用。",
+      )
+      .setHeading();
 
     new Setting(containerEl)
       .setName("监听文件夹")
